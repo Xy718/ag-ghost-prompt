@@ -14,7 +14,10 @@ import {
   markPredictionFeedback,
   updateSettings,
 } from './state-store.mjs';
-import { buildUserStyleProfile } from './style-profiler.mjs';
+import {
+  buildUserStyleProfile,
+  enrichStyleProfileWithAI,
+} from './style-profiler.mjs';
 
 function parseArgs(argv) {
   const positional = [];
@@ -51,7 +54,9 @@ if (cmd === 'trigger') {
 }
 
 if (cmd === 'profile') {
-  const profile = buildUserStyleProfile({ force: Boolean(flags.refresh) });
+  const profile = flags.refresh
+    ? await enrichStyleProfileWithAI({ force: true })
+    : buildUserStyleProfile({ force: false });
   console.log(JSON.stringify(profile, null, 2));
   process.exit(0);
 }

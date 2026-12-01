@@ -16,7 +16,11 @@ import {
   isEffectiveEnabled,
   updateSettings,
 } from '../core/state-store.mjs';
-import { buildUserStyleProfile } from '../core/style-profiler.mjs';
+import {
+  buildUserStyleProfile,
+  enrichStyleProfileWithAI,
+  shouldRefreshAiPersona,
+} from '../core/style-profiler.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = resolve(__dirname, '..');
@@ -88,7 +92,10 @@ export function inspectBridgeHealth() {
 
 async function buildStudioSnapshot({ forceProfile = false } = {}) {
   const settings = getSettings();
-  const profile = buildUserStyleProfile({ force: forceProfile });
+  let profile = buildUserStyleProfile({ force: forceProfile });
+  if (forceProfile || shouldRefreshAiPersona(profile)) {
+    profile = await enrichStyleProfileWithAI({ force: forceProfile });
+  }
   const stats = getStats();
   const bridge = inspectBridgeHealth();
   let models = [];

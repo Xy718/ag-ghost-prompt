@@ -1,5 +1,5 @@
 /**
- * AG Ghost Prompt - Canonical State & Settings Store
+ * AG Ghost Prompt - Canonical State, Feedback & Settings Store
  * Shared across Stop Hook, Sidecar, MCP Server, and Electron Main Shell Bridge.
  */
 import {
@@ -53,12 +53,15 @@ export const DEFAULT_SETTINGS = {
 export const DEFAULT_STATS = {
   generatedCount: 0,
   acceptedCount: 0,
+  ignoredCount: 0,
+  feedbackSeq: 0,
   acceptedByKey: {
     Tab: 0,
     ArrowRight: 0,
     Enter: 0,
   },
-  dismissedCount: 0,
+  acceptedSamples: [],
+  ignoredSamples: [],
   totalLatencyMs: 0,
   avgLatencyMs: 0,
   recentHistory: [],
@@ -126,7 +129,7 @@ export function getSettings() {
       ...(saved?.customApi && typeof saved.customApi === 'object' ? saved.customApi : {}),
     },
   };
-  merged.delayMs = Math.max(0, Math.min(10000, Number(merged.delayMs ?? 900) || 0));
+  merged.delayMs = Math.max(0, Math.min(10000, Number(merged.delayMs ?? 400) || 0));
   if (merged.enterBehavior !== 'send') merged.enterBehavior = 'materialize';
   if (merged.provider !== 'openai_compatible') merged.provider = 'antigravity';
   return merged;
@@ -142,7 +145,7 @@ export function updateSettings(patch = {}) {
       ...(patch?.customApi && typeof patch.customApi === 'object' ? patch.customApi : {}),
     },
   };
-  next.delayMs = Math.max(0, Math.min(10000, Number(next.delayMs ?? 900) || 0));
+  next.delayMs = Math.max(0, Math.min(10000, Number(next.delayMs ?? 400) || 0));
   if (next.enterBehavior !== 'send') next.enterBehavior = 'materialize';
   if (next.provider !== 'openai_compatible') next.provider = 'antigravity';
   writeJsonAtomic(SETTINGS_PATH, next, 0o600);
@@ -188,40 +191,85 @@ export function savePrediction(convId, record) {
   return payload;
 }
 
-export function markPredictionFeedback(convId, action, keyName = '') {
+/**
+ * Settles a prediction as either 'accepted' or 'ignored' (any unaccepted suggestion = ignored,
+ * regardless of whether the user typed their own text, sent another message, or pressed Esc).
+ */
+export function markPredictionFeedback(convId, action, keyName = '', actualUserReply = '') {
   const cur = getPrediction(convId);
-  if (!cur) return null;
-  const nextStatus = action === 'accept' ? 'accepted' : 'dismissed';
-  if (cur.status === nextStatus) return cur;
+  if (!cur || !cur.suggestion) return null;
+
+  const isAccept = action === 'accept';
+  const nextStatus = isAccept ? 'accepted' : 'ignored';
+
+  // Avoid double-counting if already settled
+  if (cur.status === 'accepted' || cur.status === 'ignored' || cur.status === 'dismissed') {
+    // Still attach actualUserReply contrast if newly discovered on next turn!
+    if (!isAccept && actualUserReply && !cur.actualUserReply) {
+      const enriched = savePrediction(convId, { ...cur, status: 'ignored', actualUserReply });
+      attachActualReplyToIgnoredSample(cur.suggestion, actualUserReply);
+      return enriched;
+    }
+    return cur;
+  }
 
   const updated = savePrediction(convId, {
     ...cur,
     status: nextStatus,
-    actedKey: keyName || null,
+    actedKey: isAccept ? (keyName || 'Tab') : null,
+    actualUserReply: actualUserReply || undefined,
     actedAt: Date.now(),
   });
 
   const stats = getStats();
-  if (action === 'accept') {
+  stats.feedbackSeq = (stats.feedbackSeq || 0) + 1;
+
+  if (isAccept) {
     stats.acceptedCount = (stats.acceptedCount || 0) + 1;
     if (keyName && stats.acceptedByKey && keyName in stats.acceptedByKey) {
       stats.acceptedByKey[keyName] = (stats.acceptedByKey[keyName] || 0) + 1;
     }
-  } else if (action === 'dismiss') {
-    stats.dismissedCount = (stats.dismissedCount || 0) + 1;
+    const cleanSug = cur.suggestion.trim();
+    stats.acceptedSamples = [
+      cleanSug,
+      ...(stats.acceptedSamples || []).filter((x) => x !== cleanSug),
+    ].slice(0, 12);
+  } else {
+    stats.ignoredCount = (stats.ignoredCount || 0) + 1;
+    const item = {
+      predicted: cur.suggestion.trim(),
+      actual: actualUserReply ? actualUserReply.trim().slice(0, 100) : '',
+      ts: Date.now(),
+    };
+    stats.ignoredSamples = [
+      item,
+      ...(stats.ignoredSamples || []).filter((x) => x.predicted !== item.predicted),
+    ].slice(0, 12);
   }
 
   if (Array.isArray(stats.recentHistory)) {
-    const item = stats.recentHistory.find(
+    const hItem = stats.recentHistory.find(
       (h) => h.conversationId === cur.conversationId && h.stepIndex === cur.stepIndex
     );
-    if (item) {
-      item.status = nextStatus;
-      item.actedKey = keyName || null;
+    if (hItem) {
+      hItem.status = nextStatus;
+      hItem.actedKey = isAccept ? (keyName || 'Tab') : null;
     }
   }
   writeJsonAtomic(STATS_PATH, stats, 0o600);
   return updated;
+}
+
+function attachActualReplyToIgnoredSample(predictedText, actualText) {
+  try {
+    const stats = getStats();
+    if (!Array.isArray(stats.ignoredSamples)) return;
+    const hit = stats.ignoredSamples.find((x) => x && x.predicted === predictedText.trim());
+    if (hit && !hit.actual) {
+      hit.actual = actualText.trim().slice(0, 100);
+      writeJsonAtomic(STATS_PATH, stats, 0o600);
+    }
+  } catch {}
 }
 
 export function recordGeneratedStat(entry) {
@@ -247,13 +295,17 @@ export function recordGeneratedStat(entry) {
 
 export function getStats() {
   const saved = readJsonSafe(STATS_PATH, {});
+  const ignoredCount = Number(saved?.ignoredCount ?? saved?.dismissedCount ?? 0);
   return {
     ...DEFAULT_STATS,
     ...(saved && typeof saved === 'object' ? saved : {}),
+    ignoredCount,
     acceptedByKey: {
       ...DEFAULT_STATS.acceptedByKey,
       ...(saved?.acceptedByKey && typeof saved.acceptedByKey === 'object' ? saved.acceptedByKey : {}),
     },
+    acceptedSamples: Array.isArray(saved?.acceptedSamples) ? saved.acceptedSamples : [],
+    ignoredSamples: Array.isArray(saved?.ignoredSamples) ? saved.ignoredSamples : [],
     recentHistory: Array.isArray(saved?.recentHistory) ? saved.recentHistory : [],
   };
 }
@@ -264,7 +316,7 @@ export function emitHeartbeat(payload) {
   } catch {}
 }
 
-export function tryAcquireTurnLock(convId, stepIndex, ttlMs = 25000) {
+export function tryAcquireTurnLock(convId, stepIndex, ttlMs = 18000) {
   ensureDataDirs();
   const id = sanitizeConvId(convId);
   if (!id) return false;

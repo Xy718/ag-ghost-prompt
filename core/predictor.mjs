@@ -1,8 +1,8 @@
 /**
  * AG Ghost Prompt - Turn Context Extractor & Follow-up Message Predictor
- * Reads the finished session turn, blends the user's local speaking-style profile,
- * waits for the configured post-turn quiet delay, and publishes a natural single-line
- * placeholder suggestion ready to materialize via Tab / ArrowRight / Enter.
+ * Reads the finished session turn, settles any prior unaccepted suggestion as 'ignored'
+ * (paired with what the user actually typed!), blends the evolving personal style profile,
+ * and publishes a natural single-line placeholder suggestion.
  */
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -15,7 +15,9 @@ import {
   BRAIN_DIR,
   getPrediction,
   getSettings,
+  getStats,
   isEffectiveEnabled,
+  markPredictionFeedback,
   recordGeneratedStat,
   sanitizeConvId,
   savePrediction,
@@ -23,8 +25,10 @@ import {
 } from './state-store.mjs';
 import {
   buildUserStyleProfile,
+  enrichStyleProfileWithAI,
   extractUserRequestText,
   redactSecrets,
+  shouldRefreshAiPersona,
 } from './style-profiler.mjs';
 
 function sleep(ms) {
@@ -81,7 +85,6 @@ export function readRecentTurnContext(transcriptPath) {
 
     if (userTurns.length === 0 && !latestAssistantReply) return null;
 
-    // Trim long assistant markdown tightly for fast TTFT while preserving opening & closing intent
     let compactAssistant = latestAssistantReply;
     if (compactAssistant.length > 760) {
       compactAssistant =
@@ -97,6 +100,7 @@ export function readRecentTurnContext(transcriptPath) {
 
     return {
       lastStepIndex,
+      latestUserRaw: userTurns.length > 0 ? userTurns[userTurns.length - 1].text : '',
       recentUserMessages: userTurns.slice(-2).map((u) => u.text.slice(0, 220)),
       latestAssistantReply: compactAssistant,
       asksChoiceOrConfirm,
@@ -110,7 +114,6 @@ export function sanitizeSuggestedPlaceholder(rawText, profile) {
   if (!rawText) return '';
   let s = String(rawText).trim();
 
-  // Take first non-empty line that isn't a markdown heading or label
   const lines = s
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -118,15 +121,13 @@ export function sanitizeSuggestedPlaceholder(rawText, profile) {
   if (lines.length === 0) return '';
   s = lines[0];
 
-  // Strip common LLM prefixes or wrapping quotes/backticks
   s = s
     .replace(/^(?:建议(?:回复|输入|消息)?|下一句|用户(?:可能说)?|Placeholder|Draft)\s*[:：]\s*/i, '')
     .replace(/^["'“”‘’「」『』`]+|["'“”‘’「」『』`]+$/g, '')
-    .replace(/\u00b7/g, '，') // Never emit middle dot per user typography rule
+    .replace(/\u00b7/g, '，')
     .replace(/\s{2,}/g, ' ')
     .trim();
 
-  // Match the user's real trailing-period habit!
   const periodRatio = profile?.traits?.endsWithPeriodRatio ?? 0.15;
   if (periodRatio < 0.35) {
     s = s.replace(/[。.]$/, '');
@@ -139,26 +140,31 @@ export function sanitizeSuggestedPlaceholder(rawText, profile) {
   return s;
 }
 
-export function buildPredictionPrompts({ turnContext, profile, customStyleNotes = '' }) {
+export function buildPredictionPrompts({ turnContext, profile, stats, customStyleNotes = '' }) {
   const examplesBlock = (profile?.examples || [])
     .slice(0, 6)
     .map((ex, i) => `${i + 1}. ${ex}`)
     .join('\n');
 
+  const avoidList = (profile?.traits?.avoidPatterns || []).slice(0, 3);
+  const acceptedRecent = (stats?.acceptedSamples || []).slice(0, 4);
+
   const intentHint = turnContext.asksChoiceOrConfirm
-    ? '助手在回复末尾向我提出了确认项或选项。请站在“我（用户）”的视角，用我一贯果断直接的说话习惯给出拍板确认或推进指令（若助手有推荐项，默认顺着推荐项往下推进）。'
-    : '助手刚完成了本轮回复或代码操作。请站在“我（用户）”的视角，预测我最可能紧接着发出的一句自然跟进指令（例如让它实测验证、跑通构建、检查边界情况、优化体验或推进下一步）。';
+    ? '助手在回复末尾提出了确认项或选择。请站在“我（用户）”的视角，用我一贯干脆直接的口吻给出拍板或附加具体要求。'
+    : '助手刚完成了回复或改动。请站在“我（用户）”的视角，预测我紧接着最可能说的一句自然跟进话语（如验证效果、指出细节优化或推进下一步）。';
 
   const systemPrompt = [
     '你是输入框跟进消息预测器（类似 OpenAI Codex 的 Composer Predictions）。',
-    '你的唯一任务：站在【用户本人】第一人称视角，预测用户在看完助手刚刚的回复后，下一句最想在聊天框输入的话。',
+    '唯一任务：站在【用户本人】第一人称视角，预测用户看完助手刚才的回复后，下一句最想在输入框敲出的话。',
     '',
     '【硬性铁律】',
-    '1. 只能输出最终那 1 句用户会发的话本身，绝对不要加引号、编号、解释、前缀或换行。',
-    '2. 角色绝对不能反：你是向 AI 提要求或拍板的【用户】，绝不能说出“需要我帮你…”、“请问您…”等助手口吻，也绝不能出现“请详细阐述…”这种死板 AI 腔。',
-    `3. 严格复刻该用户的个人说话风格画像：${profile?.traits?.promptDirective || '简短口语直给，句末不加句号'}`,
-    customStyleNotes ? `4. 用户额外口吻偏好：${customStyleNotes}` : '',
-    examplesBlock ? `\n【该用户平时真实的说话原句样本（请模仿其语气、词汇、长短与标点习惯，但内容必须贴合当前对话）】\n${examplesBlock}` : '',
+    '1. 只能输出最终那 1 句用户会发的话本身，不要加引号、编号、解释、前缀或换行。',
+    '2. 角色绝对不能反：你是向 AI 提要求或拍板的【用户】，严禁出现助手客服腔或“请详细阐述…”等 AI 套话。',
+    `3. 严格贴合该用户的个人说话风格画像：${profile?.traits?.promptDirective || '简短口语直给，句末不加句号'}`,
+    avoidList.length > 0 ? `4. 避坑准则（从用户过往未采纳记录提炼）：${avoidList.join('；')}` : '',
+    customStyleNotes ? `5. 用户补充口吻偏好：${customStyleNotes}` : '',
+    acceptedRecent.length > 0 ? `\n【该用户近期满意并直接采纳的句式风格】：${acceptedRecent.join(' / ')}` : '',
+    examplesBlock ? `\n【该用户近期真实原句样本（模仿其语气、长短与标点，内容必须贴合当前上下文）】\n${examplesBlock}` : '',
   ]
     .filter(Boolean)
     .join('\n');
@@ -214,7 +220,6 @@ export async function generatePredictionForConversation({
     }
   }
 
-  // Brief settle pause when triggered from Stop hook so final PLANNER_RESPONSE is flushed to transcript.jsonl
   if (!skipDelay && !mockTurnContext) {
     await sleep(140);
   }
@@ -226,8 +231,19 @@ export async function generatePredictionForConversation({
   }
 
   const stepIndex = turnContext.lastStepIndex || 0;
+  const existing = getPrediction(id);
+
+  // Implicit negative feedback ("不采纳就是忽略，不管怎么忽略的"):
+  // If a prior turn's prediction was left unaccepted (or already marked ignored when typing started)
+  // and the user moved on with their own message, settle it as 'ignored' and record what they actually said!
+  if (!mockTurnContext && existing && existing.stepIndex < stepIndex && existing.suggestion) {
+    const actualSaid = turnContext.latestUserRaw || '';
+    if (actualSaid && actualSaid.trim() !== existing.suggestion.trim()) {
+      markPredictionFeedback(id, 'ignore', '', actualSaid);
+    }
+  }
+
   if (!force) {
-    const existing = getPrediction(id);
     if (existing && existing.stepIndex === stepIndex && existing.status === 'ready' && existing.suggestion) {
       return { ok: true, cached: true, prediction: existing };
     }
@@ -244,9 +260,11 @@ export async function generatePredictionForConversation({
 
   try {
     const profile = buildUserStyleProfile({ force: false });
+    const stats = getStats();
     const { systemPrompt, prompt } = buildPredictionPrompts({
       turnContext,
       profile,
+      stats,
       customStyleNotes: settings.customStyleNotes || '',
     });
 
@@ -273,7 +291,6 @@ export async function generatePredictionForConversation({
       return { ok: false, reason: 'empty_model_output' };
     }
 
-    // Ensure at least settings.delayMs has elapsed since turn end ("消息结束之后的一小会之后")
     if (!skipDelay && settings.delayMs > 0) {
       const elapsed = Date.now() - startedTurnEndAt;
       if (elapsed < settings.delayMs) {
@@ -281,7 +298,6 @@ export async function generatePredictionForConversation({
       }
     }
 
-    // Re-check that no newer step arrived while we were generating!
     if (!mockTurnContext && resolvedTranscript) {
       const latestCheck = readRecentTurnContext(resolvedTranscript);
       if (latestCheck && latestCheck.lastStepIndex > stepIndex) {
@@ -305,6 +321,11 @@ export async function generatePredictionForConversation({
       modelUsed: llmRes.modelUsed,
       latencyMs: llmRes.latencyMs,
     });
+
+    // Trigger non-blocking AI persona distillation in the background if due!
+    if (shouldRefreshAiPersona(profile)) {
+      enrichStyleProfileWithAI({ force: false }).catch(() => {});
+    }
 
     return { ok: true, prediction: saved, profile };
   } catch (err) {

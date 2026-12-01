@@ -609,7 +609,7 @@ export function buildStudioBodyHtml() {
             <div class="card-hd">
               <div>
                 <div class="card-title">我的说话风格画像</div>
-                <div class="card-sub">离线提炼自本机历史对话语料，零隐私外传</div>
+                <div class="card-sub">结合近期对话与采纳反馈由轻量模型动态进化</div>
               </div>
             </div>
 
@@ -633,6 +633,7 @@ export function buildStudioBodyHtml() {
             </div>
 
             <div id="style-tags" class="tag-list"></div>
+            <div id="ai-persona-summary" style="font-size:11.5px;color:var(--gp-muted);margin:-4px 0 12px;line-height:1.45;"></div>
 
             <div style="font-size:11.5px;font-weight:600;margin-bottom:6px;color:var(--gp-muted);">
               近期真实语感参考样本
@@ -823,7 +824,11 @@ export function buildSharedControllerScript() {
       // Stats chip
       const sChip = $('stats-chip');
       if (sChip && stats) {
-        sChip.textContent = `已生成 ${stats.generatedCount || 0} 次 / 实装 ${stats.acceptedCount || 0} 次`;
+        const acc = stats.acceptedCount || 0;
+        const ign = stats.ignoredCount || 0;
+        const settled = acc + ign;
+        const rateStr = settled > 0 ? ` (${Math.round((acc / settled) * 100)}% 采纳)` : '';
+        sChip.textContent = `已实装 ${acc} / 未采纳 ${ign}${rateStr}`;
       }
 
       // Metrics
@@ -832,7 +837,7 @@ export function buildSharedControllerScript() {
       $('m-len').textContent = `${profile?.traits?.medianLength ?? 22} 字`;
       $('m-hit').textContent = stats?.avgLatencyMs ? `${(stats.avgLatencyMs / 1000).toFixed(1)}s` : '--';
 
-      // Style tags
+      // Style tags & AI persona summary
       const tagsEl = $('style-tags');
       tagsEl.innerHTML = '';
       for (const t of profile?.traits?.styleTags || []) {
@@ -840,6 +845,11 @@ export function buildSharedControllerScript() {
         span.className = 'style-tag';
         span.textContent = t;
         tagsEl.appendChild(span);
+      }
+      const aiSumEl = $('ai-persona-summary');
+      if (aiSumEl) {
+        aiSumEl.textContent = profile?.traits?.aiSummary || '';
+        aiSumEl.style.display = profile?.traits?.aiSummary ? 'block' : 'none';
       }
 
       // Samples
@@ -919,9 +929,9 @@ export function buildSharedControllerScript() {
           const stLabel =
             h.status === 'accepted'
               ? `已实装 (${h.actedKey || 'Tab'})`
-              : h.status === 'dismissed'
-                ? '已忽略'
-                : '已就绪';
+              : h.status === 'ignored' || h.status === 'dismissed'
+                ? '未采纳'
+                : '待实装';
           meta.textContent = `${stLabel} / ${((h.latencyMs || 0) / 1000).toFixed(1)}s`;
           row.appendChild(txt);
           row.appendChild(meta);

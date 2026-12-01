@@ -333,7 +333,23 @@
       sendBridgeCmd({ cmd: 'regenerate', conversationId: inst.conversationId });
     });
 
+    function markImplicitlyIgnored() {
+      if (!inst.showing || !inst.activeSuggestion || !inst.conversationId) return;
+      const dKey = `${inst.conversationId}:${inst.activeStepIndex}`;
+      if (!localDismissedKeys.has(dKey)) {
+        localDismissedKeys.add(dKey);
+        sendBridgeCmd({
+          cmd: 'feedback',
+          action: 'ignore',
+          conversationId: inst.conversationId,
+        });
+      }
+      inst.showing = false;
+      inst.activeSuggestion = '';
+    }
+
     const onCompStart = () => {
+      markImplicitlyIgnored();
       inst.isComposing = true;
       renderComposerInstance(inst);
     };
@@ -342,6 +358,7 @@
       renderComposerInstance(inst);
     };
     const onInputOrPaste = () => {
+      markImplicitlyIgnored();
       requestAnimationFrame(() => renderComposerInstance(inst));
     };
 
@@ -369,16 +386,8 @@
       if (key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        const dKey = `${inst.conversationId}:${inst.activeStepIndex}`;
-        localDismissedKeys.add(dKey);
-        inst.showing = false;
+        markImplicitlyIgnored();
         renderComposerInstance(inst);
-        sendBridgeCmd({
-          cmd: 'feedback',
-          action: 'dismiss',
-          key: 'Escape',
-          conversationId: inst.conversationId,
-        });
         return;
       }
 

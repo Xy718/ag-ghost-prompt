@@ -13,7 +13,11 @@ import {
   isEffectiveEnabled,
   updateSettings,
 } from '../../core/state-store.mjs';
-import { buildUserStyleProfile } from '../../core/style-profiler.mjs';
+import {
+  buildUserStyleProfile,
+  enrichStyleProfileWithAI,
+  shouldRefreshAiPersona,
+} from '../../core/style-profiler.mjs';
 import { inspectBridgeHealth } from '../../mcp/server.mjs';
 import {
   buildSharedControllerScript,
@@ -37,7 +41,10 @@ function recordBridgeHealth() {
 
 async function getSnapshot({ forceProfile = false } = {}) {
   const settings = getSettings();
-  const profile = buildUserStyleProfile({ force: forceProfile });
+  let profile = buildUserStyleProfile({ force: forceProfile });
+  if (forceProfile || shouldRefreshAiPersona(profile)) {
+    profile = await enrichStyleProfileWithAI({ force: forceProfile });
+  }
   const stats = getStats();
   const bridge = recordBridgeHealth();
   let models = [];
