@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { generateViaLanguageServer } from './ls-client.mjs';
 import {
   BRAIN_DIR,
+  getSettings,
   getStats,
   readJsonSafe,
   STYLE_PROFILE_PATH,
@@ -382,10 +383,11 @@ export async function enrichStyleProfileWithAI({ force = false } = {}) {
     .join('\n\n');
 
   try {
+    const settings = getSettings();
     const res = await generateViaLanguageServer({
       systemPrompt: sysPrompt,
       prompt: userPrompt,
-      preferredModel: 'auto',
+      preferredModel: settings.antigravityModel || 'auto',
     });
 
     const jsonText = String(res.text || '')
