@@ -329,7 +329,15 @@
     wandShadow.getElementById('btn').addEventListener('click', (e) => {
       e.stopPropagation();
       if (!inst.conversationId) return;
-      localDismissedKeys.delete(`${inst.conversationId}:${inst.activeStepIndex}`);
+      for (const k of Array.from(localDismissedKeys)) {
+        if (k.startsWith(`${inst.conversationId}:`)) {
+          localDismissedKeys.delete(k);
+        }
+      }
+      inst.wandHost.setAttribute('data-generating', 'true');
+      if (isLexicalEditorEmpty(inst.box, inst.editorEl)) {
+        try { inst.editorEl.focus(); } catch {}
+      }
       sendBridgeCmd({ cmd: 'regenerate', conversationId: inst.conversationId });
     });
 

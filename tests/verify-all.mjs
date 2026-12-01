@@ -207,7 +207,30 @@ async function testStyleProfilerAndLivePrediction() {
   assert.equal(sanitizeSuggestedPlaceholder('好的，明白了。', profile), '__SKIP__');
   assert.equal(sanitizeSuggestedPlaceholder('还有什么可以优化的地方吗？', profile), '__SKIP__');
 
-  console.log(`  PASS: 10-turn context window, selective NONE filter & live prediction (${res.prediction.latencyMs}ms via ${res.prediction.modelUsed} -> "${res.prediction.suggestion}")`);
+  // Verify manual sparkle wand click (force: true) on a CLOSED completion turn MUST generate a real suggestion (never skipped as NONE!)
+  const forcedClosedRes = await generatePredictionForConversation({
+    conversationId: '00000000-0000-4000-8000-000000000006',
+    force: true,
+    skipDelay: true,
+    mockTurnContext: {
+      lastStepIndex: 574,
+      turnCountIncluded: 2,
+      conversationArc: [
+        { user: '把采纳结算改成发送瞬间立即结算', assistantBrief: '已完成发送瞬间即时结算改造。', isLast: false },
+        { user: '这个右方向键开关也去掉，默认启用', assistant: '已移除「允许右方向键（→）实装」开关，并改为全局默认始终启用。', isLast: true },
+      ],
+      recentUserMessages: ['把采纳结算改成发送瞬间立即结算', '这个右方向键开关也去掉，默认启用'],
+      latestAssistantReply: '已移除「允许右方向键（→）实装」开关，并改为全局默认始终启用。',
+      asksChoiceOrConfirm: false,
+      hasActionableFollowupCue: false,
+    },
+  });
+  assert.equal(forcedClosedRes.ok, true);
+  assert.equal(Boolean(forcedClosedRes.skipped), false, 'Manual wand click (force: true) must NEVER skip with NONE');
+  assert.equal(forcedClosedRes.prediction?.status, 'ready');
+  assert.ok(forcedClosedRes.prediction?.suggestion.length >= 2);
+
+  console.log(`  PASS: 10-turn context, selective NONE filter, manual wand force -> "${forcedClosedRes.prediction.suggestion}", & live prediction -> "${res.prediction.suggestion}"`);
 }
 
 async function testStopAndSendTimeHooks() {
@@ -261,9 +284,13 @@ async function testStopAndSendTimeHooks() {
   assert.deepEqual(JSON.parse(hookOut.trim()), {});
   assert.ok(hookElapsed < 800, `PreInvocation hook took too long (${hookElapsed}ms)`);
 
-  // Wait briefly (~180ms) for detached background settlement to flush
-  await new Promise((r) => setTimeout(r, 220));
-  const afterHook = getPrediction(convHook);
+  // Poll up to 2000ms for detached background settlement to flush
+  let afterHook = getPrediction(convHook);
+  const pollDeadline = Date.now() + 2000;
+  while (afterHook?.status === 'ready' && Date.now() < pollDeadline) {
+    await new Promise((r) => setTimeout(r, 40));
+    afterHook = getPrediction(convHook);
+  }
   assert.equal(afterHook.status, 'ignored', 'PreInvocation hook must settle prediction at send time');
   assert.equal(afterHook.settledAtSend, true);
   assert.equal(afterHook.actualUserReply, '先别部署，加一个条数配置项');
@@ -627,7 +654,7 @@ try {
   if (statsBackup !== null) {
     writeFileSync(STATS_PATH, statsBackup, { mode: 0o600 });
   }
-  for (const suffix of ['1', '2', '3', '4', '5']) {
+  for (const suffix of ['1', '2', '3', '4', '5', '6']) {
     rmSync(join(PREDICTIONS_DIR, `00000000-0000-4000-8000-00000000000${suffix}.json`), { force: true });
   }
 }

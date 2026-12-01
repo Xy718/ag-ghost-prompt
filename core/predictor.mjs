@@ -217,7 +217,9 @@ export function buildPredictionPrompts({
   stats,
   customStyleNotes = '',
   triggerPolicy = 'smart',
+  previousSuggestion = '',
 }) {
+  const mustGenerate = triggerPolicy === 'always';
   const examplesBlock = (profile?.examples || [])
     .slice(0, 6)
     .map((ex, i) => `${i + 1}. ${ex}`)
@@ -226,35 +228,45 @@ export function buildPredictionPrompts({
   const avoidList = (profile?.traits?.avoidPatterns || []).slice(0, 3);
   const acceptedRecent = (stats?.acceptedSamples || []).slice(0, 4);
 
-  const selectiveRuleBlock =
-    triggerPolicy === 'always'
-      ? ''
-      : [
-          '',
-          '【宁缺毋滥门控准则（极重要：不该出的时候只输出 NONE）】',
-          '并不是每一轮对话都需要建议 placeholder！遇到以下任意场景，请直接只输出四个大写字母 NONE（不要输出其他任何字符）：',
-          '1. 纯解释/纯问答已闭环：用户刚问了一个概念、计费、原理或逻辑问题，助手已经完整解答完毕且结尾没有任何待确认选项或待执行动作——此时用户大概率会有自己的新想法或换话题，强行猜一句只会造成视觉干扰；',
-          '2. 任务已彻底收尾完结：代码已改完验证通过、Git 已提交或用户刚说完收工确认，没有顺理成章的下一步动作；',
-          '3. 低置信度水词：如果你发现只能编出“好的明白了”、“谢谢”、“还有什么可以优化吗”这种空洞客套话，坚决输出 NONE。',
-          triggerPolicy === 'strict'
-            ? '4. 当前为【严格强意图模式】：只有当助手明确抛出了问题/选项等用户拍板，或有极其明确的紧接操作（如立即测试/重启/部署）时才输出建议，其余一律输出 NONE。'
-            : '4. 只有当助手抛出了确认项/选项待拍板，或任务正处于推进中途（如方案刚定待开发、代码刚改完待测试验收、遇到风险待决策）能高置信度预测用户下一句具体指令时，才输出建议句子！',
-        ].join('\n');
+  const selectiveRuleBlock = mustGenerate
+    ? ''
+    : [
+        '',
+        '【宁缺毋滥门控准则（极重要：不该出的时候只输出 NONE）】',
+        '并不是每一轮对话都需要建议 placeholder！遇到以下任意场景，请直接只输出四个大写字母 NONE（不要输出其他任何字符）：',
+        '1. 纯解释/纯问答已闭环：用户刚问了一个概念、计费、原理或逻辑问题，助手已经完整解答完毕且结尾没有任何待确认选项或待执行动作——此时用户大概率会有自己的新想法或换话题，强行猜一句只会造成视觉干扰；',
+        '2. 任务已彻底收尾完结：代码已改完验证通过、Git 已提交或用户刚说完收工确认，没有顺理成章的下一步动作；',
+        '3. 低置信度水词：如果你发现只能编出“好的明白了”、“谢谢”、“还有什么可以优化吗”这种空洞客套话，坚决输出 NONE。',
+        triggerPolicy === 'strict'
+          ? '4. 当前为【严格强意图模式】：只有当助手明确抛出了问题/选项等用户拍板，或有极其明确的紧接操作（如立即测试/重启/部署）时才输出建议，其余一律输出 NONE。'
+          : '4. 只有当助手抛出了确认项/选项待拍板，或任务正处于推进中途（如方案刚定待开发、代码刚改完待测试验收、遇到风险待决策）能高置信度预测用户下一句具体指令时，才输出建议句子！',
+      ].join('\n');
 
   const intentHint = turnContext.asksChoiceOrConfirm
     ? '助手在回复末尾提出了确认项、观点征询或选项。请站在“我（用户）”的视角，用我一贯干脆直接的口吻给出拍板回应或附加具体要求。'
-    : '请先按【宁缺毋滥门控准则】判断当前回合是否有明确、高价值的自然下一步动作：若任务已闭环或纯解答无下文，直接输出 NONE；若有高置信度的推进/验收指令，用我本人的说话风格输出那 1 句话。';
+    : mustGenerate
+      ? '当前为用户主动点击手动生成（或开启了每轮必出模式），严禁输出 NONE！即使上一轮改动刚收尾或解答已闭环，也必须结合最近多轮目标脉络，站在“我（用户）”的视角，用我一贯的口吻给出最自然、有实质推进感的一步后续话语（如实际体验检查、边界情况追问、提交收尾或下一步具体推进想法；严禁输出空洞的“好的明白了”）。'
+      : '请先按【宁缺毋滥门控准则】判断当前回合是否有明确、高价值的自然下一步动作：若任务已闭环或纯解答无下文，直接输出 NONE；若有高置信度的推进/验收指令，用我本人的说话风格输出那 1 句话。';
+
+  const outputRule1 = mustGenerate
+    ? '1. 只输出最终那 1 句用户会发的话本身（不要引号、编号、解释、前缀或换行；严禁输出 NONE 或留空）。'
+    : '1. 要么只输出 NONE（代表本轮静默不出建议），要么只输出最终那 1 句用户会发的话本身（不要引号、编号、解释、前缀或换行）。';
 
   const systemPrompt = [
     '你是输入框跟进消息预测器（类似 OpenAI Codex 的 Composer Predictions）。',
-    '核心职责：站在【用户本人】第一人称视角，结合当前完整对话脉络，决定是否需要预测下一句输入；若需要，输出用户本人最可能敲出的那 1 句话。',
+    mustGenerate
+      ? '核心职责：站在【用户本人】第一人称视角，结合当前完整对话脉络，输出用户本人最可能紧接着敲出的那 1 句话。'
+      : '核心职责：站在【用户本人】第一人称视角，结合当前完整对话脉络，决定是否需要预测下一句输入；若需要，输出用户本人最可能敲出的那 1 句话。',
     '',
     '【输出铁律】',
-    '1. 要么只输出 NONE（代表本轮静默不出建议），要么只输出最终那 1 句用户会发的话本身（不要引号、编号、解释、前缀或换行）。',
+    outputRule1,
     '2. 角色绝对不能反：你是向 AI 提要求或拍板的【用户】，严禁出现助手客服腔或“请详细阐述…”等 AI 套话。',
     `3. 严格贴合该用户的个人说话风格画像：${profile?.traits?.promptDirective || '简短口语直给，句末不加句号'}`,
     avoidList.length > 0 ? `4. 避坑准则（从用户过往未采纳记录提炼）：${avoidList.join('；')}` : '',
     customStyleNotes ? `5. 用户补充口吻偏好：${customStyleNotes}` : '',
+    previousSuggestion
+      ? `6. 换新切入点：本轮上一条候选是「${previousSuggestion}」，用户刚主动点击了重新生成，请换一个不同角度或不同关注点的自然下一句，严禁重复原句！`
+      : '',
     selectiveRuleBlock,
     acceptedRecent.length > 0 ? `\n【该用户近期满意并直接采纳的句式】：${acceptedRecent.join(' / ')}` : '',
     examplesBlock ? `\n【该用户近期真实原句样本（仅模仿语气、长短与标点，内容必须贴合当前会话脉络）】\n${examplesBlock}` : '',
@@ -280,11 +292,15 @@ export function buildPredictionPrompts({
     arcLines.push('', '[助手刚刚结束的回复]:', turnContext.latestAssistantReply || '（已完成任务）');
   }
 
+  const outputPromptLabel = mustGenerate
+    ? '输出（直接输出我下一句最可能发的那 1 句话，禁止输出 NONE）：'
+    : '输出（NONE 或我下一句要发的话）：';
+
   const prompt = [
     `=== 当前会话最近 ${turnContext.turnCountIncluded || turnContext.recentUserMessages?.length || 1} 轮完整上下文脉络 ===`,
     ...arcLines,
     '',
-    `=== 预测指引 ===\n${intentHint}\n输出（NONE 或我下一句要发的话）：`,
+    `=== 预测指引 ===\n${intentHint}\n${outputPromptLabel}`,
   ].join('\n');
 
   return { systemPrompt, prompt };
@@ -374,32 +390,49 @@ export async function generatePredictionForConversation({
   try {
     const profile = buildUserStyleProfile({ force: false });
     const stats = getStats();
+    const prevCand =
+      force && existing && existing.stepIndex === stepIndex && existing.suggestion
+        ? existing.suggestion
+        : '';
+
     const { systemPrompt, prompt } = buildPredictionPrompts({
       turnContext,
       profile,
       stats,
       customStyleNotes: settings.customStyleNotes || '',
       triggerPolicy: effectivePolicy,
+      previousSuggestion: prevCand,
     });
 
-    let llmRes;
-    if (settings.provider === 'openai_compatible' && settings.customApi?.apiKey) {
-      llmRes = await generateViaOpenAiCompatible({
-        baseUrl: settings.customApi.baseUrl,
-        apiKey: settings.customApi.apiKey,
-        model: settings.customApi.model,
-        systemPrompt,
-        prompt,
-      });
-    } else {
-      llmRes = await generateViaLanguageServer({
-        systemPrompt,
-        prompt,
+    const invokeModel = async (sys, usr) => {
+      if (settings.provider === 'openai_compatible' && settings.customApi?.apiKey) {
+        return generateViaOpenAiCompatible({
+          baseUrl: settings.customApi.baseUrl,
+          apiKey: settings.customApi.apiKey,
+          model: settings.customApi.model,
+          systemPrompt: sys,
+          prompt: usr,
+        });
+      }
+      return generateViaLanguageServer({
+        systemPrompt: sys,
+        prompt: usr,
         preferredModel: settings.antigravityModel || 'auto',
       });
+    };
+
+    let llmRes = await invokeModel(systemPrompt, prompt);
+    let suggestion = sanitizeSuggestedPlaceholder(llmRes.text, profile);
+
+    // If user explicitly clicked manual regenerate (or 'always' policy) and model still returned NONE/filler, retry once forcing a concrete action
+    if (effectivePolicy === 'always' && (suggestion === '__SKIP__' || !suggestion)) {
+      llmRes = await invokeModel(
+        systemPrompt,
+        `${prompt}\n（补充强制要求：用户刚主动点击了手动生成按钮，严禁输出 NONE 或“好的明白了”等客套词，请直接给出 1 句具体的验证、测试或推进指令！）`
+      );
+      suggestion = sanitizeSuggestedPlaceholder(llmRes.text, profile);
     }
 
-    const suggestion = sanitizeSuggestedPlaceholder(llmRes.text, profile);
     if (suggestion === '__SKIP__' || (!suggestion && effectivePolicy !== 'always')) {
       const skipped = recordSkippedStat(id, stepIndex, 'model_selective_skip');
       if (shouldRefreshAiPersona(profile)) {
