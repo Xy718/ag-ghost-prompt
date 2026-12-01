@@ -320,25 +320,48 @@ function applyAsarBridge({ mode, detachedRestart, forceUnpatchAsar = false }) {
   const stagedPath = `/tmp/ag_gp_staged_${process.pid}_${Date.now()}.asar`;
   writeFileSync(stagedPath, patchedBuf);
 
+  const expectedSha = createHash('sha256').update(patchedBuf).digest('hex');
+
   if (detachedRestart) {
+    const logPath = join(UNIVERSAL_BRIDGE_DIR, 'bridge-swap.log');
+    mkdirSync(UNIVERSAL_BRIDGE_DIR, { recursive: true, mode: 0o700 });
+    const pat = `${appPath}/Contents/`;
     const swapScript = `
-      sleep 2
-      osascript -e 'tell application "Antigravity" to quit' >/dev/null 2>&1 || true
-      for i in $(seq 1 25); do
-        if ! pgrep -x "Electron" >/dev/null 2>&1 && ! pgrep -f "${appPath}/Contents/MacOS" >/dev/null 2>&1; then
-          break
-        fi
-        sleep 0.3
+      set -u
+      exec >>"${logPath}" 2>&1
+      echo "[$(date '+%F %T')] Starting bridge swap (waiting 5s for turn stream to finish)..."
+      sleep 5
+      osascript -e 'tell application id "com.google.antigravity" to quit' >/dev/null 2>&1 || osascript -e 'tell application "Antigravity" to quit' >/dev/null 2>&1 || true
+      for i in $(seq 1 15); do
+        pgrep -f "${pat}" >/dev/null 2>&1 || break
+        sleep 1
       done
-      mv -f "${stagedPath}" "${asarPath}"
+      if pgrep -f "${pat}" >/dev/null 2>&1; then
+        pkill -TERM -f "${pat}" >/dev/null 2>&1 || true
+        sleep 3
+      fi
+      if pgrep -f "${pat}" >/dev/null 2>&1; then
+        pkill -KILL -f "${pat}" >/dev/null 2>&1 || true
+        sleep 1
+      fi
+      cp -f "${stagedPath}" "${asarPath}.gp_new" && mv -f "${asarPath}.gp_new" "${asarPath}"
+      rm -f "${stagedPath}"
+      GOT_SHA="$(shasum -a 256 "${asarPath}" | awk '{print $1}')"
+      if [ "$GOT_SHA" != "${expectedSha}" ] && [ -f "${asarPath}.bak" ]; then
+        echo "[$(date '+%F %T')] SHA mismatch ($GOT_SHA != ${expectedSha}), rolling back!"
+        cp -f "${asarPath}.bak" "${asarPath}"
+      else
+        echo "[$(date '+%F %T')] Installed bridge OK (sha=$GOT_SHA)"
+      fi
       open -a "${appPath}"
+      echo "[$(date '+%F %T')] Relaunched ${appPath}"
     `;
-    const child = spawn('/bin/sh', ['-c', swapScript], {
+    const child = spawn('/bin/bash', ['-c', swapScript], {
       detached: true,
       stdio: 'ignore',
     });
     child.unref();
-    return { staged: stagedPath, restarted: true };
+    return { staged: stagedPath, expected_sha256: expectedSha, log: logPath, restarted: true };
   }
 
   const tmpTarget = `${asarPath}.gp_tmp`;
