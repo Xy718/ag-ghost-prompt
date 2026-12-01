@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "ag-ghost-prompt": {
+      "command": "/bin/sh",
+      "args": [
+        "${PLUGIN_ROOT}/bin/run-node.sh",
+        "${PLUGIN_ROOT}/mcp/server.mjs"
+      ]
+    }
+  }
+}

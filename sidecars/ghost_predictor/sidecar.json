@@ -1,0 +1,21 @@
+{
+  "command": "/bin/sh",
+  "args": ["../../bin/run-node.sh", "main.mjs"],
+  "restart_policy": "always",
+  "display_name": "AG Ghost Prompt",
+  "description": "仿 Codex 输入框跟进建议常驻引擎，提炼本地个人说话风格、管理预测缓存并提供右侧配置面板与壳层桥健康巡检。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": true
+  },
+  "ui_config": {
+    "display_name": "Ghost Prompt",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Ghost Prompt"
+      }
+    ]
+  }
+}

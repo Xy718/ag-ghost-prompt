@@ -1,0 +1,21 @@
+{
+  "name": "ag-ghost-prompt",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Codex-style Composer Predictions for Antigravity: generates follow-up message placeholders in your personal speaking style with Tab / RightArrow / Enter materialization.",
+  "scripts": {
+    "build:panel": "node scripts/build-panel.mjs",
+    "build": "npm run build:panel",
+    "install:plugin": "node scripts/install.mjs",
+    "install:bridge": "node scripts/install.mjs --install-bridge",
+    "uninstall:bridge": "node scripts/install.mjs --uninstall-bridge",
+    "status": "node scripts/install.mjs --status",
+    "profile": "node core/cli.mjs profile --refresh",
+    "test": "node tests/verify-all.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "esbuild": "^0.25.0"
+  }
+}

@@ -1,0 +1,355 @@
+/**
+ * AG Ghost Prompt - Language Server & External OpenAI-Compatible Client
+ * Discovers Antigravity's local LanguageServer automatically (env -> cached file -> ps/lsof)
+ * and calls stateless GetModelResponse with zero external configuration required.
+ */
+import { execFileSync } from 'node:child_process';
+import http from 'node:http';
+import https from 'node:https';
+import {
+  LS_ENDPOINT_PATH,
+  readJsonSafe,
+  writeJsonAtomic,
+} from './state-store.mjs';
+
+const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
+const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 4, rejectUnauthorized: false });
+
+const LS_SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService/';
+const CONV_SERVICE_PREFIX = '/product.v1.ConversationService/';
+
+let cachedModels = { key: '', fetchedAt: 0, models: [] };
+
+function rawHttpPost({ protocol, host = '127.0.0.1', port, path, headers, bodyText, timeoutMs = 12000 }) {
+  return new Promise((resolve, reject) => {
+    const mod = protocol === 'https' ? https : http;
+    const req = mod.request(
+      {
+        hostname: host,
+        port,
+        path,
+        method: 'POST',
+        agent: protocol === 'https' ? httpsAgent : httpAgent,
+        headers: {
+          'Content-Type': 'application/json',
+          'Connect-Protocol-Version': '1',
+          ...headers,
+          'Content-Length': Buffer.byteLength(bodyText),
+        },
+      },
+      (res) => {
+        let chunks = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => {
+          chunks += c;
+        });
+        res.on('end', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) {
+            try {
+              resolve(chunks ? JSON.parse(chunks) : {});
+            } catch (err) {
+              reject(new Error(`Invalid JSON from ${path}: ${err.message}`));
+            }
+          } else {
+            reject(
+              Object.assign(new Error(`HTTP ${res.statusCode} on ${path}: ${chunks.slice(0, 200)}`), {
+                statusCode: res.statusCode,
+              })
+            );
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error(`Timeout after ${timeoutMs}ms on ${path}`));
+    });
+    req.end(bodyText);
+  });
+}
+
+async function probeEndpointCandidate(port, csrf) {
+  if (!port || !csrf) return null;
+  for (const protocol of ['http', 'https']) {
+    try {
+      await rawHttpPost({
+        protocol,
+        port,
+        path: `${LS_SERVICE_PREFIX}GetCascadeModelConfigData`,
+        headers: { 'x-codeium-csrf-token': csrf },
+        bodyText: '{}',
+        timeoutMs: 1800,
+      });
+      return { protocol, host: '127.0.0.1', port: Number(port), csrf, updatedAt: Date.now() };
+    } catch {}
+  }
+  return null;
+}
+
+function discoverFromProcessTable() {
+  const candidates = [];
+  try {
+    const psOut = execFileSync('/bin/ps', ['-axww', '-o', 'pid=,command='], {
+      encoding: 'utf-8',
+      timeout: 2500,
+    });
+    for (const line of psOut.split('\n')) {
+      if (!line.includes('language_server')) continue;
+      const trimmed = line.trim();
+      const pidMatch = trimmed.match(/^(\d+)\s+(.*)$/);
+      if (!pidMatch) continue;
+      const pid = Number(pidMatch[1]);
+      const cmd = pidMatch[2];
+      const csrfMatch = cmd.match(/--csrf_token(?:=|\s+)([^\s"']+)/);
+      if (!csrfMatch) continue;
+      const csrf = csrfMatch[1];
+
+      try {
+        const lsofOut = execFileSync(
+          '/usr/sbin/lsof',
+          ['-Pan', '-p', String(pid), '-iTCP', '-sTCP:LISTEN'],
+          { encoding: 'utf-8', timeout: 2500 }
+        );
+        for (const lLine of lsofOut.split('\n')) {
+          const portMatch = lLine.match(/(?:127\.0\.0\.1|\*|localhost):(\d+)\s+\(LISTEN\)/);
+          if (portMatch) {
+            candidates.push({ pid, port: Number(portMatch[1]), csrf });
+          }
+        }
+      } catch {}
+    }
+  } catch {}
+  return candidates;
+}
+
+export async function resolveLsEndpoint() {
+  // 1. Environment variables (present inside Antigravity shell / hooks)
+  const envAddr = process.env.ANTIGRAVITY_LS_ADDRESS || '';
+  const envCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
+  if (envAddr && envCsrf) {
+    const m = envAddr.match(/^(?:https?:\/\/)?([^:/]+):(\d+)/);
+    if (m) {
+      const ok = await probeEndpointCandidate(Number(m[2]), envCsrf);
+      if (ok) {
+        writeJsonAtomic(LS_ENDPOINT_PATH, ok, 0o600);
+        return ok;
+      }
+    }
+  }
+
+  // 2. Cached endpoint file written by Electron bridge or previous call
+  const saved = readJsonSafe(LS_ENDPOINT_PATH, null);
+  if (saved?.port && saved?.csrf) {
+    try {
+      await rawHttpPost({
+        protocol: saved.protocol || 'http',
+        port: Number(saved.port),
+        path: `${LS_SERVICE_PREFIX}GetCascadeModelConfigData`,
+        headers: { 'x-codeium-csrf-token': saved.csrf },
+        bodyText: '{}',
+        timeoutMs: 1500,
+      });
+      return saved;
+    } catch {}
+  }
+
+  // 3. Process scan fallback (ps + lsof)
+  const procCandidates = discoverFromProcessTable();
+  for (const cand of procCandidates) {
+    const verified = await probeEndpointCandidate(cand.port, cand.csrf);
+    if (verified) {
+      writeJsonAtomic(LS_ENDPOINT_PATH, verified, 0o600);
+      return verified;
+    }
+  }
+
+  return null;
+}
+
+export async function callLsRpc(method, body = {}, timeoutMs = 15000) {
+  const ep = await resolveLsEndpoint();
+  if (!ep) {
+    throw new Error('Unable to locate running Antigravity LanguageServer');
+  }
+  return rawHttpPost({
+    protocol: ep.protocol || 'http',
+    host: ep.host || '127.0.0.1',
+    port: ep.port,
+    path: `${LS_SERVICE_PREFIX}${method}`,
+    headers: { 'x-codeium-csrf-token': ep.csrf },
+    bodyText: JSON.stringify(body),
+    timeoutMs,
+  });
+}
+
+export async function callConversationRpc(method, body = {}, timeoutMs = 6000) {
+  const ep = await resolveLsEndpoint();
+  if (!ep) {
+    throw new Error('Unable to locate running Antigravity LanguageServer');
+  }
+  return rawHttpPost({
+    protocol: ep.protocol || 'http',
+    host: ep.host || '127.0.0.1',
+    port: ep.port,
+    path: `${CONV_SERVICE_PREFIX}${method}`,
+    headers: {
+      'x-antigravity-csrf-token': ep.csrf,
+      'x-codeium-csrf-token': ep.csrf,
+    },
+    bodyText: JSON.stringify(body),
+    timeoutMs,
+  });
+}
+
+function scoreModelForFastPrediction(item) {
+  const id = String(item.modelId || '').toLowerCase();
+  const label = String(item.label || '').toLowerCase();
+  if (id.includes('orchestrator')) return 999;
+  if (id.includes('carbon-low') || id.includes('flash-lite')) return 1;
+  if (id.includes('flash') && id.includes('low')) return 2;
+  if (id.includes('carbon-medium') || id.includes('flash')) return 3;
+  if (id.includes('hydrogen-low') || label.includes('gemini') && id.includes('low')) return 4;
+  if (id.includes('neon-low')) return 5;
+  if (id.includes('low')) return 6;
+  if (id.includes('medium')) return 10;
+  return 20;
+}
+
+export async function listAvailableFastModels() {
+  const ep = await resolveLsEndpoint();
+  if (!ep) return [];
+  const epKey = `${ep.port}:${ep.csrf}`;
+  if (cachedModels.key === epKey && Date.now() - cachedModels.fetchedAt < 5 * 60 * 1000 && cachedModels.models.length > 0) {
+    return cachedModels.models;
+  }
+
+  const res = await callLsRpc('GetCascadeModelConfigData', {}, 5000);
+  const rawList = res?.clientModelConfigs || res?.userStatus?.cascadeModelConfigData?.clientModelConfigs || [];
+  const models = rawList
+    .map((cfg) => ({
+      label: cfg?.label || cfg?.modelId || 'Unknown Model',
+      modelId: cfg?.modelId || '',
+      enumModel: cfg?.modelOrAlias?.model || cfg?.modelOrAlias?.alias || '',
+    }))
+    .filter((m) => m.enumModel && !m.modelId.includes('orchestrator'))
+    .sort((a, b) => scoreModelForFastPrediction(a) - scoreModelForFastPrediction(b));
+
+  cachedModels = { key: epKey, fetchedAt: Date.now(), models };
+  return models;
+}
+
+export async function generateViaLanguageServer({ systemPrompt, prompt, preferredModel = 'auto' }) {
+  const models = await listAvailableFastModels();
+  const tryChain = [];
+
+  if (preferredModel && preferredModel !== 'auto') {
+    const exact = models.find(
+      (m) => m.enumModel === preferredModel || m.modelId === preferredModel || m.label === preferredModel
+    );
+    if (exact) tryChain.push(exact);
+  }
+  for (const m of models.slice(0, 3)) {
+    if (!tryChain.some((x) => x.enumModel === m.enumModel)) {
+      tryChain.push(m);
+    }
+  }
+  if (tryChain.length === 0) {
+    tryChain.push({
+      label: 'Gemini 4 Carbon (Low)',
+      modelId: 'gemini-4-carbon-low',
+      enumModel: 'MODEL_PLACEHOLDER_M438',
+    });
+  }
+
+  let lastErr = null;
+  for (let i = 0; i < Math.min(2, tryChain.length); i++) {
+    const candidate = tryChain[i];
+    const t0 = Date.now();
+    try {
+      const res = await callLsRpc(
+        'GetModelResponse',
+        {
+          model: candidate.enumModel,
+          systemPrompt,
+          prompt,
+        },
+        i === 0 ? 15000 : 22000
+      );
+      const text = String(res?.response || '').trim();
+      if (text) {
+        return {
+          text,
+          modelUsed: candidate.label,
+          latencyMs: Date.now() - t0,
+        };
+      }
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error('GetModelResponse returned empty output');
+}
+
+export async function generateViaOpenAiCompatible({ baseUrl, apiKey, model, systemPrompt, prompt }) {
+  const cleanBase = String(baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const endpoint = cleanBase.endsWith('/chat/completions') ? cleanBase : `${cleanBase}/chat/completions`;
+  const urlObj = new URL(endpoint);
+  const t0 = Date.now();
+
+  const bodyText = JSON.stringify({
+    model: model || 'gpt-4.1-mini',
+    temperature: 0.5,
+    max_tokens: 90,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: prompt },
+    ],
+  });
+
+  const headers = { 'Content-Type': 'application/json' };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  const res = await new Promise((resolve, reject) => {
+    const mod = urlObj.protocol === 'https:' ? https : http;
+    const req = mod.request(
+      {
+        hostname: urlObj.hostname,
+        port: urlObj.port || (urlObj.protocol === 'https:' ? 443 : 80),
+        path: urlObj.pathname + urlObj.search,
+        method: 'POST',
+        headers: {
+          ...headers,
+          'Content-Length': Buffer.byteLength(bodyText),
+        },
+      },
+      (resp) => {
+        let raw = '';
+        resp.setEncoding('utf8');
+        resp.on('data', (c) => {
+          raw += c;
+        });
+        resp.on('end', () => {
+          if (resp.statusCode >= 200 && resp.statusCode < 300) {
+            try {
+              resolve(JSON.parse(raw));
+            } catch (e) {
+              reject(e);
+            }
+          } else {
+            reject(new Error(`Custom API HTTP ${resp.statusCode}: ${raw.slice(0, 180)}`));
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.setTimeout(12000, () => req.destroy(new Error('Custom API request timeout')));
+    req.end(bodyText);
+  });
+
+  const text = String(res?.choices?.[0]?.message?.content || '').trim();
+  return {
+    text,
+    modelUsed: model || 'Custom API',
+    latencyMs: Date.now() - t0,
+  };
+}

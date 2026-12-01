@@ -1,0 +1,11 @@
+{
+  "gp-predict-on-stop": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./hooks/on-stop.sh",
+        "timeout": 5
+      }
+    ]
+  }
+}
