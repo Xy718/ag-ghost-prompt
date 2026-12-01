@@ -141,7 +141,6 @@ function setupBridge() {
     const settings = readJsonSafe(SETTINGS_PATH, {
       enabled: true,
       enterBehavior: 'materialize',
-      enableRightArrow: true,
       enableEnter: true,
       showComposerWand: true,
     });

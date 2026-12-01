@@ -12,7 +12,6 @@
     settings: {
       enabled: true,
       enterBehavior: 'materialize',
-      enableRightArrow: true,
       enableEnter: true,
       showComposerWand: true,
     },
@@ -417,7 +416,7 @@
       }
 
       const canTab = key === 'Tab';
-      const canRight = key === 'ArrowRight' && cfg.enableRightArrow !== false;
+      const canRight = key === 'ArrowRight';
       const canEnter = key === 'Enter' && cfg.enableEnter !== false;
 
       if (canTab || canRight || canEnter) {

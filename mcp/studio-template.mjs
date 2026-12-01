@@ -724,16 +724,6 @@ export function buildStudioBodyHtml() {
 
             <div class="form-row">
               <div>
-                <div class="form-label">允许右方向键（→）实装</div>
-                <div class="form-hint">输入框聚焦且为空时，按右方向键同样采纳建议文本</div>
-              </div>
-              <label class="switch-wrap">
-                <input id="toggle-right-arrow" type="checkbox" checked />
-              </label>
-            </div>
-
-            <div class="form-row">
-              <div>
                 <div class="form-label">回合结束后静默等待时间</div>
                 <div class="form-hint">AI 消息输出完毕后等待一小会儿再浮现建议，贴合阅读节奏</div>
               </div>
@@ -894,7 +884,6 @@ export function buildSharedControllerScript() {
 
       // Controls sync
       $('toggle-enabled').checked = currentSettings.enabled !== false;
-      $('toggle-right-arrow').checked = currentSettings.enableRightArrow !== false;
       if (document.activeElement !== $('input-style-notes')) {
         $('input-style-notes').value = currentSettings.customStyleNotes || '';
       }
@@ -993,10 +982,6 @@ export function buildSharedControllerScript() {
 
     $('toggle-enabled').addEventListener('change', (e) => {
       savePatch({ enabled: e.target.checked }, e.target.checked ? '已开启跟进建议' : '已暂停跟进建议');
-    });
-
-    $('toggle-right-arrow').addEventListener('change', (e) => {
-      savePatch({ enableRightArrow: e.target.checked });
     });
 
     document.querySelectorAll('#seg-policy .seg-btn').forEach((btn) => {

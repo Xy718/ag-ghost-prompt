@@ -318,6 +318,7 @@ async function testMcpServerAndPanel() {
     assert.equal(readRes.result.contents[0].mimeType, 'text/html;profile=mcp-app');
     assert.ok(html.includes('Ghost Prompt') && html.includes('我的说话风格画像'));
     assert.ok(html.includes('出词克制策略') && html.includes('当前目标上下文轮数（最近 X 条）'));
+    assert.equal(html.includes('允许右方向键'), false, 'Right-arrow toggle option must be removed');
     assert.equal(html.includes('\u00b7'), false, 'Panel HTML must not contain middle dot U+00B7');
 
     const statusRes = await rpc(4, 'tools/call', { name: 'gp_status', arguments: {} });
@@ -483,7 +484,7 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   // Push a ready suggestion for the active conversation
   ctx.window.__agGpPushState({
     enabled: true,
-    settings: { enterBehavior: 'materialize', enableRightArrow: true, enableEnter: true },
+    settings: { enterBehavior: 'materialize', enableEnter: true },
     predictions: {
       '11111111-2222-4333-8444-555555555555': {
         stepIndex: 12,
@@ -535,7 +536,7 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   insertCallCount = 0;
   ctx.window.__agGpPushState({
     enabled: true,
-    settings: { enterBehavior: 'materialize', enableRightArrow: true, enableEnter: true },
+    settings: { enterBehavior: 'materialize', enableEnter: true },
     predictions: {
       '11111111-2222-4333-8444-555555555555': {
         stepIndex: 13,
@@ -564,7 +565,7 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   simNow += 1000;
   ctx.window.__agGpPushState({
     enabled: true,
-    settings: { enterBehavior: 'materialize', enableRightArrow: true, enableEnter: true },
+    settings: { enterBehavior: 'materialize', enableEnter: true },
     predictions: {
       '11111111-2222-4333-8444-555555555555': {
         stepIndex: 14,
@@ -590,7 +591,7 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   simNow += 1000;
   ctx.window.__agGpPushState({
     enabled: true,
-    settings: { enterBehavior: 'send', enableRightArrow: true, enableEnter: true },
+    settings: { enterBehavior: 'send', enableEnter: true },
     predictions: {
       '11111111-2222-4333-8444-555555555555': {
         stepIndex: 15,

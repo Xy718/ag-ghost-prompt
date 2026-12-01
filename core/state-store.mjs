@@ -39,7 +39,6 @@ export const DEFAULT_SETTINGS = {
   contextHistoryCount: 10, // Number of recent user turns fed into predictor (default 10, range 1..30)
   triggerPolicy: 'smart', // 'smart' (selective high-confidence) | 'strict' (only explicit questions/next-actions) | 'always' (100% turns)
   enterBehavior: 'materialize', // 'materialize' (Tab / -> / Enter insert draft) | 'send' (Enter inserts & sends)
-  enableRightArrow: true,
   enableEnter: true,
   showComposerWand: true,
   provider: 'antigravity', // 'antigravity' | 'openai_compatible'
@@ -134,6 +133,7 @@ function normalizeSettingsShape(merged) {
   if (merged.enterBehavior !== 'send') merged.enterBehavior = 'materialize';
   if (merged.provider !== 'openai_compatible') merged.provider = 'antigravity';
   delete merged.showKeyHintBadge;
+  delete merged.enableRightArrow;
   return merged;
 }
 
