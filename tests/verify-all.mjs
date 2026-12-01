@@ -377,11 +377,19 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   const cmdLogs = [];
   const listeners = {};
 
+  const wandListeners = {};
   const fakeShadowEls = {
     line: { style: {}, classList: { add() {}, remove() {} } },
-    txt: { textContent: '' },
-    cap: { hidden: false },
-    btn: { addEventListener() {} },
+    txt: { textContent: '', hidden: false },
+    'ph-wrap': { hidden: true },
+    'base-ph': { textContent: '' },
+    'wand-label': { textContent: '' },
+    'inline-wand': {
+      attributes: {},
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return this.attributes[k] ?? null; },
+      addEventListener(type, fn) { wandListeners[type] = fn; },
+    },
   };
 
   function makeFakeEl(tag = 'div') {
@@ -393,6 +401,7 @@ async function testBridgeScriptsCompileAndKeySimulation() {
       attributes: {},
       setAttribute(k, v) { this.attributes[k] = String(v); },
       getAttribute(k) { return this.attributes[k] ?? null; },
+      hasAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k); },
       removeAttribute(k) { delete this.attributes[k]; },
       attachShadow() {
         return {
@@ -415,7 +424,10 @@ async function testBridgeScriptsCompileAndKeySimulation() {
     };
   }
 
-  const fakePlaceholder = makeFakeEl('p');
+  const fakePlaceholder = {
+    ...makeFakeEl('p'),
+    textContent: '输入任何问题，输入 @ 提及，/ 触发操作',
+  };
   const fakeSendBtn = {
     disabled: false,
     click() { sendClicked = true; },
@@ -508,13 +520,40 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   vm.runInNewContext(ghostCode, ctx);
   assert.equal(typeof ctx.window.__agGpPushState, 'function');
 
+  // 0) When NO GP is ready (e.g. skipped turn or idle), inline placeholder suffix "，✨ 生成建议" MUST render directly after native placeholder!
+  ctx.window.__agGpPushState({
+    enabled: true,
+    settings: { enterBehavior: 'materialize', enableEnter: true },
+    predictions: {
+      '11111111-2222-4333-8444-555555555555': {
+        stepIndex: 11,
+        status: 'skipped',
+        suggestion: '',
+      },
+    },
+  });
+  assert.equal(fakeBox.getAttribute('data-ag-gp-inline'), 'true', 'Inline placeholder trigger mode should activate when no GP is ready');
+  assert.equal(fakeBox.getAttribute('data-ag-gp-showing'), null);
+  assert.equal(fakeShadowEls['ph-wrap'].hidden, false);
+  assert.equal(fakeShadowEls['base-ph'].textContent, '输入任何问题，输入 @ 提及，/ 触发操作，');
+  assert.equal(fakeShadowEls['wand-label'].textContent, '生成建议');
+
+  // Clicking inline "✨ 生成建议" switches immediately to "生成中..." and dispatches regenerate!
+  wandListeners.click({ preventDefault() {}, stopPropagation() {} });
+  assert.equal(fakeShadowEls['wand-label'].textContent, '生成中...');
+  assert.equal(fakeShadowEls['inline-wand'].getAttribute('data-generating'), 'true');
+  assert.ok(cmdLogs.some((m) => m.includes('"cmd":"regenerate"')), 'Clicking inline wand must dispatch regenerate');
+
   // Push a ready suggestion for the active conversation
+  simNow += 500;
   ctx.window.__agGpPushState({
     enabled: true,
     settings: { enterBehavior: 'materialize', enableEnter: true },
     predictions: {
       '11111111-2222-4333-8444-555555555555': {
         stepIndex: 12,
+        updatedAt: simNow,
+        generatedAt: simNow,
         status: 'ready',
         suggestion: '帮我跑一下测试验证看看',
       },
@@ -522,6 +561,8 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   });
 
   assert.equal(fakeBox.getAttribute('data-ag-gp-showing'), 'true', 'Ghost overlay should activate on empty composer');
+  assert.equal(fakeBox.getAttribute('data-ag-gp-inline'), null);
+  assert.equal(fakeShadowEls['ph-wrap'].hidden, true);
   assert.equal(fakeShadowEls.txt.textContent, '帮我跑一下测试验证看看');
 
   // 1) IME composing must NOT hijack Tab/Enter

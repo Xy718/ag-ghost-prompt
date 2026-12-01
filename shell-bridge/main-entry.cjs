@@ -142,7 +142,6 @@ function setupBridge() {
       enabled: true,
       enterBehavior: 'materialize',
       enableEnter: true,
-      showComposerWand: true,
     });
 
     if (extraConvId && UUID_RE.test(extraConvId)) {

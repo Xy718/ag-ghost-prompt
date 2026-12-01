@@ -40,7 +40,6 @@ export const DEFAULT_SETTINGS = {
   triggerPolicy: 'smart', // 'smart' (selective high-confidence) | 'strict' (only explicit questions/next-actions) | 'always' (100% turns)
   enterBehavior: 'materialize', // 'materialize' (Tab / -> / Enter insert draft) | 'send' (Enter inserts & sends)
   enableEnter: true,
-  showComposerWand: true,
   provider: 'antigravity', // 'antigravity' | 'openai_compatible'
   antigravityModel: 'auto',
   customApi: {
@@ -134,6 +133,7 @@ function normalizeSettingsShape(merged) {
   if (merged.provider !== 'openai_compatible') merged.provider = 'antigravity';
   delete merged.showKeyHintBadge;
   delete merged.enableRightArrow;
+  delete merged.showComposerWand;
   return merged;
 }
 

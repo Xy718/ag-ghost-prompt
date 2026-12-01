@@ -2,6 +2,13 @@
   if (typeof window.__agGpCleanup === 'function') {
     try { window.__agGpCleanup(); } catch {}
   }
+  try {
+    document.querySelectorAll('.ag-gp-wand-host, .ag-gp-ghost-host').forEach((el) => el.remove());
+    document.querySelectorAll('[data-testid="agent-input-box"]').forEach((box) => {
+      box.removeAttribute('data-ag-gp-showing');
+      box.removeAttribute('data-ag-gp-inline');
+    });
+  } catch {}
   window.__agGpComposerMounted = true;
 
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -13,7 +20,6 @@
       enabled: true,
       enterBehavior: 'materialize',
       enableEnter: true,
-      showComposerWand: true,
     },
     predictions: {},
   };
@@ -30,17 +36,26 @@
   }
 
   function ensureGlobalStyle() {
-    if (document.getElementById('ag-gp-global-style')) return;
-    const style = document.createElement('style');
-    style.id = 'ag-gp-global-style';
-    style.setAttribute('data-ag-localization-skip', 'true');
-    style.textContent = `
+    let style = document.getElementById('ag-gp-global-style');
+    if (!style) {
+      style = document.createElement('style');
+      style.id = 'ag-gp-global-style';
+      style.setAttribute('data-ag-localization-skip', 'true');
+      (document.head || document.documentElement).appendChild(style);
+    }
+    const desiredCss = `
       [data-testid="agent-input-box"][data-ag-gp-showing="true"] [data-lexical-placeholder="true"] {
         opacity: 0 !important;
         visibility: hidden !important;
       }
+      [data-testid="agent-input-box"][data-ag-gp-inline="true"] [data-lexical-placeholder="true"] {
+        opacity: 0 !important;
+        pointer-events: none !important;
+      }
     `;
-    (document.head || document.documentElement).appendChild(style);
+    if (style.textContent !== desiredCss) {
+      style.textContent = desiredCss;
+    }
   }
 
   function isVisible(el) {
@@ -118,12 +133,10 @@
 
   function isLexicalEditorEmpty(box, editorEl) {
     if (!editorEl || !editorEl.isConnected) return false;
-    // Primary check: Lexical RichTextPlugin only renders [data-lexical-placeholder="true"] when editor is completely empty
     const hasNativePlaceholder = Boolean(box.querySelector('[data-lexical-placeholder="true"]'));
     const rawText = (editorEl.textContent || '').replace(/[\u200b\ufeff]/g, '');
     if (rawText.length > 0) return false;
 
-    // Also inspect __lexicalEditor state if attached
     const lex = editorEl.__lexicalEditor;
     if (lex && typeof lex.getEditorState === 'function') {
       try {
@@ -131,7 +144,6 @@
         lex.getEditorState().read(() => {
           const map = lex.getEditorState()._nodeMap;
           if (map && map.size > 2) {
-            // More than root + 1 empty paragraph (e.g. mention pill or list item)
             for (const node of map.values()) {
               if (node.__type && node.__type !== 'root' && node.__type !== 'paragraph') {
                 nonEmpty = true;
@@ -151,7 +163,6 @@
     if (!editorEl || !suggestionText) return false;
     editorEl.focus({ preventScroll: true });
 
-    // Place collapsed caret inside empty Lexical root if focus wasn't inside yet
     try {
       const sel = window.getSelection();
       if (sel && !editorEl.contains(sel.anchorNode)) {
@@ -164,7 +175,6 @@
     } catch {}
 
     // IMPORTANT: Lexical reconciles DOM asynchronously inside microtasks!
-    // Never chain execCommand + paste + beforeinput synchronously, or Lexical will queue 3 insertions!
     // Dispatch ONLY native execCommand('insertText') first, then verify AFTER 60ms reconciliation.
     let execAttempted = false;
     try {
@@ -198,7 +208,6 @@
       return true;
     }
 
-    // Async fallback ONLY if Lexical is STILL empty after microtask + frame flush (60ms)
     setTimeout(() => {
       if (!checkText() && isLexicalEditorEmpty(box, editorEl)) {
         try {
@@ -216,11 +225,12 @@
   }
 
   function createComposerInstance(box, editorEl) {
-    // 1. Ghost Placeholder Shadow Host inside editorEl.parentElement
+    // Unified Shadow Host inside editorEl.parentElement:
+    // - Renders either the predicted Ghost Prompt OR the native placeholder + inline clickable "，✨ 生成建议"
     const ghostHost = document.createElement('div');
     ghostHost.className = 'ag-gp-ghost-host';
     ghostHost.setAttribute('data-ag-localization-skip', 'true');
-    ghostHost.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:1;overflow:hidden;';
+    ghostHost.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:5;overflow:hidden;';
     const ghostShadow = ghostHost.attachShadow({ mode: 'open' });
     ghostShadow.innerHTML = `
       <style>
@@ -234,78 +244,88 @@
           left: 8px;
           right: 8px;
           top: 8px;
-          display: flex;
-          align-items: center;
-          gap: 7px;
-          overflow: hidden;
-          white-space: nowrap;
-          opacity: 0;
-          transform: translateY(1px);
-          transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1), transform 150ms cubic-bezier(0.22, 1, 0.36, 1);
-        }
-        .ghost-line.visible {
-          opacity: 1;
-          transform: translateY(0);
-        }
-        .ghost-text {
+          display: block;
           overflow: hidden;
           text-overflow: ellipsis;
           white-space: nowrap;
+          pointer-events: none;
+          opacity: 0;
+        }
+        .ghost-line.mode-suggestion {
+          opacity: 1;
+          transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+        }
+        .ghost-line.mode-inline {
+          opacity: 1;
+          transition: none;
+        }
+        .ghost-text {
+          pointer-events: none;
           color: var(--gp-placeholder-fg, rgba(120, 128, 142, 0.72));
+        }
+        .ph-wrap {
+          display: inline;
+          pointer-events: none;
+          color: var(--gp-native-ph-fg, var(--gp-placeholder-fg, rgba(120, 128, 142, 0.72)));
+        }
+        .ph-wrap[hidden], .ghost-text[hidden] {
+          display: none !important;
+        }
+        .base-ph {
+          pointer-events: none;
+          color: inherit;
+        }
+        .inline-wand {
+          appearance: none;
+          border: 0;
+          background: transparent;
+          font: inherit;
+          letter-spacing: inherit;
+          line-height: inherit;
+          color: inherit;
+          display: inline;
+          padding: 1px 5px;
+          margin: -1px -3px;
+          border-radius: 5px;
+          corner-shape: squircle;
+          pointer-events: auto;
+          cursor: pointer;
+          transition: color 130ms ease, background-color 130ms ease;
+        }
+        .star-ico {
+          display: inline-block;
+          width: 0.96em;
+          height: 0.96em;
+          vertical-align: -0.13em;
+          margin-right: 3px;
+          transition: transform 160ms ease, color 130ms ease;
+        }
+        .inline-wand:hover {
+          color: var(--gp-wand-hover-fg, rgba(226, 232, 240, 0.92));
+          background: var(--gp-wand-hover-bg, rgba(96, 165, 250, 0.12));
+        }
+        .inline-wand:hover .star-ico {
+          color: var(--gp-wand-accent, #60a5fa);
+          transform: scale(1.1);
+        }
+        .inline-wand[data-generating="true"] {
+          color: var(--gp-wand-accent, #60a5fa);
+          pointer-events: none;
+          cursor: default;
+        }
+        .inline-wand[data-generating="true"] .star-ico {
+          color: var(--gp-wand-accent, #60a5fa);
+          animation: gpTwinkle 1s ease-in-out infinite;
+        }
+        @keyframes gpTwinkle {
+          0%, 100% { opacity: 1; transform: scale(1); }
+          50% { opacity: 0.42; transform: scale(0.86); }
         }
       </style>
       <div id="line" class="ghost-line">
         <span id="txt" class="ghost-text"></span>
+        <span id="ph-wrap" class="ph-wrap" hidden><span id="base-ph" class="base-ph"></span><button id="inline-wand" type="button" class="inline-wand" title="按你的说话风格生成下一句跟进建议"><svg class="star-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 4.4L18.2 9.2l-4.4 1.8L12 15.4l-1.8-4.4L5.8 9.2l4.4-1.8L12 3z"/><path d="M19 15l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1z"/></svg><span id="wand-label">生成建议</span></button></span>
       </div>
-    `;
-
-    // 2. Subtle Sparkle Wand Trigger in Composer Footer
-    const wandHost = document.createElement('div');
-    wandHost.className = 'ag-gp-wand-host';
-    wandHost.setAttribute('data-ag-localization-skip', 'true');
-    wandHost.style.cssText = 'display:inline-flex;align-items:center;flex:0 0 auto;margin:0 2px;';
-    const wandShadow = wandHost.attachShadow({ mode: 'open' });
-    wandShadow.innerHTML = `
-      <style>
-        :host([hidden]) { display: none !important; }
-        .wand-btn {
-          appearance: none;
-          border: 0;
-          background: transparent;
-          color: var(--wand-fg, rgba(120, 130, 148, 0.78));
-          width: 24px;
-          height: 24px;
-          padding: 0;
-          border-radius: 7px;
-          corner-shape: squircle;
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          cursor: pointer;
-          transition: background-color 140ms ease, color 140ms ease;
-        }
-        .wand-btn:hover {
-          background: var(--wand-hover, rgba(128, 138, 156, 0.12));
-          color: var(--wand-active, #3362f6);
-        }
-        :host([data-generating="true"]) .wand-btn {
-          color: var(--wand-active, #3362f6);
-          animation: gpPulse 1.2s ease-in-out infinite;
-        }
-        :host([data-ready="true"]) .wand-btn {
-          color: var(--wand-active, #3362f6);
-        }
-        @keyframes gpPulse {
-          0%, 100% { opacity: 1; transform: scale(1); }
-          50% { opacity: 0.42; transform: scale(0.88); }
-        }
-      </style>
-      <button id="btn" type="button" class="wand-btn" title="Ghost Prompt：点击按你的说话风格重新生成建议">
-        <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 3l1.8 4.4L18.2 9.2l-4.4 1.8L12 15.4l-1.8-4.4L5.8 9.2l4.4-1.8L12 3z"/>
-          <path d="M19 15l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1z"/>
-        </svg>
-      </button>
     `;
 
     const inst = {
@@ -313,8 +333,6 @@
       editorEl,
       ghostHost,
       ghostShadow,
-      wandHost,
-      wandShadow,
       conversationId: null,
       wasRunning: false,
       isComposing: false,
@@ -322,11 +340,20 @@
       activeStepIndex: -1,
       pendingMaterializedKey: '',
       lastMaterializedAt: 0,
+      manualGeneratingUntil: 0,
+      manualRequestedSince: 0,
+      nativePhSample: null,
       showing: false,
       cleanup() {},
     };
 
-    wandShadow.getElementById('btn').addEventListener('click', (e) => {
+    const inlineWandBtn = ghostShadow.getElementById('inline-wand');
+    inlineWandBtn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    inlineWandBtn.addEventListener('click', (e) => {
+      e.preventDefault();
       e.stopPropagation();
       if (!inst.conversationId) return;
       for (const k of Array.from(localDismissedKeys)) {
@@ -334,14 +361,19 @@
           localDismissedKeys.delete(k);
         }
       }
-      inst.wandHost.setAttribute('data-generating', 'true');
+      const now = Date.now();
+      inst.manualGeneratingUntil = now + 12000;
+      inst.manualRequestedSince = now;
       if (isLexicalEditorEmpty(inst.box, inst.editorEl)) {
-        try { inst.editorEl.focus(); } catch {}
+        try { inst.editorEl.focus({ preventScroll: true }); } catch {}
       }
+      renderComposerInstance(inst);
       sendBridgeCmd({ cmd: 'regenerate', conversationId: inst.conversationId });
     });
 
     function captureSendSettlement() {
+      inst.manualGeneratingUntil = 0;
+      inst.manualRequestedSince = 0;
       if (!inst.conversationId) return;
       const outgoing = (inst.editorEl.textContent || '').replace(/[\u200b\ufeff]/g, '').trim();
       if (!outgoing) return;
@@ -373,11 +405,11 @@
       renderComposerInstance(inst);
     };
     const onInputOrPaste = () => {
+      renderComposerInstance(inst);
       requestAnimationFrame(() => renderComposerInstance(inst));
     };
 
     const onKeyDownCapture = (e) => {
-      // Immediate send-time settlement when user presses Enter to send a non-empty message
       if (
         !inst.showing &&
         e.key === 'Enter' &&
@@ -417,6 +449,7 @@
         e.stopImmediatePropagation();
         const dKey = `${inst.conversationId}:${inst.activeStepIndex}`;
         localDismissedKeys.add(dKey);
+        inst.manualRequestedSince = 0;
         inst.showing = false;
         inst.activeSuggestion = '';
         renderComposerInstance(inst);
@@ -434,6 +467,7 @@
         const textToInsert = inst.activeSuggestion;
         const dKey = `${inst.conversationId}:${inst.activeStepIndex}`;
         localDismissedKeys.add(dKey);
+        inst.manualRequestedSince = 0;
         inst.showing = false;
         inst.activeSuggestion = '';
         inst.pendingMaterializedKey = key;
@@ -482,8 +516,8 @@
       editorEl.removeEventListener('input', onInputOrPaste, true);
       editorEl.removeEventListener('keydown', onKeyDownCapture, true);
       if (ghostHost.isConnected) ghostHost.remove();
-      if (wandHost.isConnected) wandHost.remove();
       box.removeAttribute('data-ag-gp-showing');
+      box.removeAttribute('data-ag-gp-inline');
     };
 
     return inst;
@@ -502,6 +536,7 @@
 
     lineEl.style.fontFamily = cs.fontFamily;
     lineEl.style.fontSize = cs.fontSize;
+    lineEl.style.fontWeight = cs.fontWeight || '400';
     lineEl.style.lineHeight = cs.lineHeight;
     lineEl.style.letterSpacing = cs.letterSpacing;
 
@@ -517,21 +552,48 @@
     }
 
     const dark = detectDarkTheme(box);
+    const defaultPhFg = dark ? 'rgba(226, 232, 240, 0.44)' : 'rgba(24, 27, 34, 0.43)';
+
+    if (nativePh && !box.hasAttribute('data-ag-gp-inline') && !box.hasAttribute('data-ag-gp-showing')) {
+      const op = parseFloat(cs.opacity ?? '1');
+      if (cs.color && Number.isFinite(op) && op > 0.05) {
+        inst.nativePhSample = { color: cs.color, opacity: op };
+      }
+    }
+
+    let resolvedPhFg = defaultPhFg;
+    if (inst.nativePhSample?.color) {
+      const m = inst.nativePhSample.color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
+      if (m) {
+        const r = Number(m[1]);
+        const g = Number(m[2]);
+        const b = Number(m[3]);
+        const baseA = m[4] === undefined ? 1 : Number(m[4]);
+        const effA = Math.min(1, Math.max(0.18, baseA * inst.nativePhSample.opacity));
+        const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+        // Guard against un-dimmed foreground fallback (e.g. opaque bright white in dark mode)
+        const looksUndimmed = effA > 0.82 && ((dark && lum > 0.72) || (!dark && lum < 0.28));
+        if (!looksUndimmed) {
+          resolvedPhFg = `rgba(${r}, ${g}, ${b}, ${+effA.toFixed(3)})`;
+        }
+      }
+    }
+
+    inst.ghostHost.style.setProperty('--gp-placeholder-fg', resolvedPhFg);
+    inst.ghostHost.style.setProperty('--gp-native-ph-fg', resolvedPhFg);
     if (dark) {
-      inst.ghostHost.style.setProperty('--gp-placeholder-fg', 'rgba(226, 232, 240, 0.44)');
-      inst.wandHost.style.setProperty('--wand-fg', 'rgba(203, 213, 225, 0.62)');
-      inst.wandHost.style.setProperty('--wand-hover', 'rgba(255, 255, 255, 0.08)');
-      inst.wandHost.style.setProperty('--wand-active', '#60a5fa');
+      inst.ghostHost.style.setProperty('--gp-wand-hover-fg', 'rgba(241, 245, 249, 0.94)');
+      inst.ghostHost.style.setProperty('--gp-wand-hover-bg', 'rgba(96, 165, 250, 0.14)');
+      inst.ghostHost.style.setProperty('--gp-wand-accent', '#60a5fa');
     } else {
-      inst.ghostHost.style.setProperty('--gp-placeholder-fg', 'rgba(24, 27, 34, 0.43)');
-      inst.wandHost.style.setProperty('--wand-fg', 'rgba(71, 85, 105, 0.68)');
-      inst.wandHost.style.setProperty('--wand-hover', 'rgba(15, 23, 42, 0.06)');
-      inst.wandHost.style.setProperty('--wand-active', '#2563eb');
+      inst.ghostHost.style.setProperty('--gp-wand-hover-fg', 'rgba(15, 23, 42, 0.92)');
+      inst.ghostHost.style.setProperty('--gp-wand-hover-bg', 'rgba(37, 99, 235, 0.10)');
+      inst.ghostHost.style.setProperty('--gp-wand-accent', '#2563eb');
     }
   }
 
   function ensureMounts(inst) {
-    const { box, editorEl, ghostHost, wandHost } = inst;
+    const { editorEl, ghostHost } = inst;
     const editorContainer = editorEl.parentElement;
     if (editorContainer) {
       const cs = getComputedStyle(editorContainer);
@@ -541,32 +603,6 @@
       if (ghostHost.parentElement !== editorContainer) {
         editorContainer.appendChild(ghostHost);
       }
-    }
-
-    const cfg = bridgeState.settings || {};
-    if (cfg.showComposerWand === false || !bridgeState.enabled || !inst.conversationId) {
-      wandHost.hidden = true;
-      return;
-    }
-
-    const footer = box.querySelector('.agy-composer-footer, [data-agent-composer-root], [data-testid="input-box-bottom-toolbar"]');
-    if (footer && footer.lastElementChild) {
-      const rightGroup = footer.lastElementChild;
-      const sendEl = rightGroup.querySelector('[data-testid="send-button"], .agy-send-button, [data-testid="input-cancel-button"]');
-      let beforeNode = sendEl;
-      while (beforeNode && beforeNode.parentElement !== rightGroup) {
-        beforeNode = beforeNode.parentElement;
-      }
-      if (beforeNode && beforeNode.parentElement === rightGroup) {
-        if (wandHost.parentElement !== rightGroup || wandHost.nextElementSibling !== beforeNode) {
-          rightGroup.insertBefore(wandHost, beforeNode);
-        }
-      } else if (wandHost.parentElement !== rightGroup) {
-        rightGroup.prepend(wandHost);
-      }
-      wandHost.hidden = (footer.clientWidth || 400) < 260;
-    } else {
-      wandHost.hidden = true;
     }
   }
 
@@ -585,9 +621,21 @@
     }
     inst.wasRunning = running;
 
-    const isGen = Boolean(enabled && pred && pred.status === 'generating' && !running);
+    const now = Date.now();
+    if (pred && pred.status !== 'generating' && (pred.updatedAt || 0) >= inst.manualRequestedSince && inst.manualRequestedSince > 0) {
+      inst.manualGeneratingUntil = 0;
+    }
+    const isManualGen = Boolean(
+      enabled &&
+      inst.manualGeneratingUntil > now &&
+      (!pred || pred.status === 'generating' || (pred.updatedAt || 0) < inst.manualRequestedSince)
+    );
+
     const stepIdx = pred?.stepIndex ?? -1;
     const dismissKey = `${convId}:${stepIdx}`;
+    const allowWhileRunning =
+      inst.manualRequestedSince > 0 && Number(pred?.generatedAt || pred?.updatedAt || 0) >= inst.manualRequestedSince;
+
     const hasReadySuggestion = Boolean(
       enabled &&
       pred &&
@@ -596,19 +644,37 @@
       !localDismissedKeys.has(dismissKey)
     );
 
-    inst.wandHost.setAttribute('data-generating', String(isGen));
-    inst.wandHost.setAttribute('data-ready', String(hasReadySuggestion));
-
-    const canDisplayGhost = Boolean(
-      hasReadySuggestion &&
-      !running &&
+    const editorEmpty = isLexicalEditorEmpty(inst.box, inst.editorEl);
+    const canOverlay = Boolean(
+      enabled &&
       !inst.isComposing &&
       !isAutocompleteMenuOpen(inst.editorEl) &&
-      isLexicalEditorEmpty(inst.box, inst.editorEl)
+      editorEmpty
+    );
+
+    const canDisplayGhost = Boolean(
+      canOverlay &&
+      hasReadySuggestion &&
+      (!running || allowWhileRunning) &&
+      !isManualGen
+    );
+
+    const nativePh = inst.box.querySelector('[data-lexical-placeholder="true"]');
+    const rawPhText = (nativePh?.textContent || '').trim();
+    const canDisplayInlineTrigger = Boolean(
+      canOverlay &&
+      !canDisplayGhost &&
+      convId &&
+      nativePh &&
+      rawPhText.length > 0
     );
 
     const lineEl = inst.ghostShadow.getElementById('line');
     const txtEl = inst.ghostShadow.getElementById('txt');
+    const phWrapEl = inst.ghostShadow.getElementById('ph-wrap');
+    const basePhEl = inst.ghostShadow.getElementById('base-ph');
+    const inlineWandEl = inst.ghostShadow.getElementById('inline-wand');
+    const wandLabelEl = inst.ghostShadow.getElementById('wand-label');
 
     if (canDisplayGhost) {
       inst.activeSuggestion = pred.suggestion;
@@ -616,13 +682,37 @@
       inst.showing = true;
       syncGhostTypography(inst);
       txtEl.textContent = pred.suggestion;
+      txtEl.hidden = false;
+      phWrapEl.hidden = true;
       inst.box.setAttribute('data-ag-gp-showing', 'true');
-      lineEl.classList.add('visible');
+      inst.box.removeAttribute('data-ag-gp-inline');
+      lineEl.classList.remove('mode-inline');
+      lineEl.classList.add('mode-suggestion');
+    } else if (canDisplayInlineTrigger) {
+      inst.showing = false;
+      inst.activeSuggestion = '';
+      syncGhostTypography(inst);
+      const cleanPh = rawPhText.replace(/[，,。.!！?？\s]+$/, '');
+      const hasCjk = /[\u4e00-\u9fff]/.test(cleanPh);
+      basePhEl.textContent = `${cleanPh}${hasCjk ? '，' : ', '}`;
+      wandLabelEl.textContent = isManualGen
+        ? (hasCjk ? '生成中...' : 'Generating...')
+        : (hasCjk ? '生成建议' : 'Suggest');
+      inlineWandEl.setAttribute('data-generating', String(isManualGen));
+      txtEl.hidden = true;
+      phWrapEl.hidden = false;
+      inst.box.removeAttribute('data-ag-gp-showing');
+      inst.box.setAttribute('data-ag-gp-inline', 'true');
+      lineEl.classList.remove('mode-suggestion');
+      lineEl.classList.add('mode-inline');
     } else {
       inst.showing = false;
       inst.activeSuggestion = '';
+      txtEl.hidden = true;
+      phWrapEl.hidden = true;
       inst.box.removeAttribute('data-ag-gp-showing');
-      lineEl.classList.remove('visible');
+      inst.box.removeAttribute('data-ag-gp-inline');
+      lineEl.classList.remove('mode-suggestion', 'mode-inline');
     }
   }
 
@@ -653,6 +743,8 @@
       if (nextConvId !== inst.conversationId) {
         inst.conversationId = nextConvId;
         inst.wasRunning = isConversationRunning(box);
+        inst.manualGeneratingUntil = 0;
+        inst.manualRequestedSince = 0;
         if (nextConvId) {
           sendBridgeCmd({ cmd: 'watch', conversationId: nextConvId });
         }
@@ -691,7 +783,8 @@
   const obs = new MutationObserver((records) => {
     for (let i = 0; i < records.length; i++) {
       const t = records[i].target;
-      if (t && t.nodeType === 1 && (t.classList?.contains('ag-gp-ghost-host') || t.classList?.contains('ag-gp-wand-host'))) {
+      const el = t && t.nodeType === 1 ? t : t?.parentElement;
+      if (el && el.classList?.contains('ag-gp-ghost-host')) {
         continue;
       }
       scheduleSync();
@@ -702,6 +795,7 @@
   obs.observe(document.documentElement, {
     childList: true,
     subtree: true,
+    characterData: true,
     attributes: true,
     attributeFilter: ['data-cascade-id', 'data-testid', 'aria-expanded', 'hidden', 'class'],
   });
