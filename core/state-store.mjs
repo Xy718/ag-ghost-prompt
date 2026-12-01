@@ -30,11 +30,12 @@ export const SETTINGS_PATH = join(DATA_DIR, 'settings.json');
 export const STYLE_PROFILE_PATH = join(DATA_DIR, 'style-profile.json');
 export const STATS_PATH = join(DATA_DIR, 'stats.json');
 export const LS_ENDPOINT_PATH = join(DATA_DIR, 'ls-endpoint.json');
+export const LS_VERIFIED_ENDPOINT_PATH = join(DATA_DIR, 'ls-verified-endpoint.json');
 export const HEARTBEAT_PATH = join(DATA_DIR, 'latest-event.json');
 
 export const DEFAULT_SETTINGS = {
   enabled: true,
-  delayMs: 900,
+  delayMs: 400,
   enterBehavior: 'materialize', // 'materialize' (Tab / -> / Enter insert draft) | 'send' (Enter inserts & sends)
   enableRightArrow: true,
   enableEnter: true,

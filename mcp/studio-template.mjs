@@ -757,7 +757,7 @@ export function buildStudioBodyHtml() {
             <div id="pane-ag-model">
               <div style="font-size:12px;font-weight:550;margin-bottom:6px;">内置轻量推理模型</div>
               <select id="select-ag-model" class="field-select">
-                <option value="auto">自动优选最快轻量模型 (Gemini 4 Carbon Low)</option>
+                <option value="auto">自动优选极速轻量模型 (Gemini 3.5 Flash Lite)</option>
               </select>
             </div>
 

@@ -79,10 +79,12 @@ function trySyncHostLsEndpoint() {
     const lsMod = require(lsModPath);
     const port = typeof lsMod.getLsPort === 'function' ? Number(lsMod.getLsPort()) : 0;
     const csrf = typeof lsMod.getLsCsrfToken === 'function' ? String(lsMod.getLsCsrfToken() || '').trim() : '';
+    const baseUrl = typeof lsMod.getLsBaseUrl === 'function' ? String(lsMod.getLsBaseUrl() || '').trim() : '';
+    const protocol = baseUrl.startsWith('http://') ? 'http' : 'https';
     if (port > 0 && csrf) {
       ensureDirs();
       const payload = JSON.stringify({
-        protocol: 'http',
+        protocol,
         host: '127.0.0.1',
         port,
         csrf,

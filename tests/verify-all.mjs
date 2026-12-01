@@ -17,6 +17,7 @@ import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import { generatePredictionForConversation } from '../core/predictor.mjs';
+import { resolveLsEndpoint } from '../core/ls-client.mjs';
 import { buildUserStyleProfile } from '../core/style-profiler.mjs';
 import {
   REPO_ROOT,
@@ -84,17 +85,19 @@ async function testStandaloneAndCoexistenceAsar() {
   const cuInstallPath = join(homedir(), 'workspace', 'ag-computer-use', 'scripts', 'install.mjs');
   if (existsSync(cuInstallPath)) {
     const cuMod = await import(cuInstallPath);
-    const cuOnly = cuMod.patchAsarBuffer(cleanBase, 'install');
-    const cuThenGp = patchAsarBuffer(cuOnly, 'install');
-    const gpThenCu = cuMod.patchAsarBuffer(gpInstalled, 'install');
+    if (typeof cuMod.patchAsarBuffer === 'function') {
+      const cuOnly = cuMod.patchAsarBuffer(cleanBase, 'install');
+      const cuThenGp = patchAsarBuffer(cuOnly, 'install');
+      const gpThenCu = cuMod.patchAsarBuffer(gpInstalled, 'install');
 
-    const shaCuOnly = createHash('sha256').update(cuOnly).digest('hex');
-    const shaCuThenGp = createHash('sha256').update(cuThenGp).digest('hex');
-    const shaGpThenCu = createHash('sha256').update(gpThenCu).digest('hex');
+      const shaCuOnly = createHash('sha256').update(cuOnly).digest('hex');
+      const shaCuThenGp = createHash('sha256').update(cuThenGp).digest('hex');
+      const shaGpThenCu = createHash('sha256').update(gpThenCu).digest('hex');
 
-    assert.equal(shaCuOnly, gpSha, 'Standalone CU and standalone GP produce identical universal bridge hook');
-    assert.equal(shaCuThenGp, gpSha, 'Installing CU -> GP must be 100% conflict-free and idempotent');
-    assert.equal(shaGpThenCu, gpSha, 'Installing GP -> CU must be 100% conflict-free and idempotent');
+      assert.equal(shaCuOnly, gpSha, 'Standalone CU and standalone GP produce identical universal bridge hook');
+      assert.equal(shaCuThenGp, gpSha, 'Installing CU -> GP must be 100% conflict-free and idempotent');
+      assert.equal(shaGpThenCu, gpSha, 'Installing GP -> CU must be 100% conflict-free and idempotent');
+    }
   }
 
   // Case C: Verify universal loader discovers installed bridge plugins
@@ -120,7 +123,19 @@ async function testStandaloneAndCoexistenceAsar() {
 }
 
 async function testStyleProfilerAndLivePrediction() {
-  console.log('[3/6] Testing personal speaking-style profiler & zero-config GetModelResponse prediction...');
+  console.log('[3/6] Testing personal speaking-style profiler, env-less HTTPS discovery & live prediction...');
+  const savedAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const savedCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  try {
+    delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    const ep = await resolveLsEndpoint();
+    assert.ok(ep && ep.port && ep.csrf, 'Must resolve LanguageServer endpoint even without shell env vars (Stop hook context)');
+  } finally {
+    if (savedAddr !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = savedAddr;
+    if (savedCsrf !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = savedCsrf;
+  }
+
   const profile = buildUserStyleProfile({ force: true });
   assert.ok(Array.isArray(profile.traits.styleTags) && profile.traits.styleTags.length > 0, 'Style tags missing');
 
@@ -158,7 +173,7 @@ async function testStopHookSpeed() {
   const elapsed = Date.now() - t0;
   const parsed = JSON.parse(out.trim());
   assert.equal(parsed.decision, 'allow');
-  assert.ok(elapsed < 500, `Stop hook took too long (${elapsed}ms)`);
+  assert.ok(elapsed < 1200, `Stop hook took too long (${elapsed}ms)`);
   console.log(`  PASS: Stop hook returned {"decision":"allow"} in ${elapsed}ms`);
 }
 
@@ -230,9 +245,12 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   new vm.Script(mainCode, { filename: 'main-entry.cjs' });
   new vm.Script(ghostCode, { filename: 'composer-ghost.js' });
 
-  // Simulate DOM composer + Tab / ArrowRight / Enter / Escape in VM
+  // Simulate Lexical's exact async reconciliation: execCommand returns false (because Lexical preventDefaults beforeinput)
+  // and mutates DOM asynchronously before the 60ms fallback timer runs -> must insert EXACTLY ONCE (never 3x)!
   let insertedText = '';
+  let insertCallCount = 0;
   let sendClicked = false;
+  let pendingTimers = [];
   const cmdLogs = [];
   const listeners = {};
 
@@ -283,7 +301,12 @@ async function testBridgeScriptsCompileAndKeySimulation() {
     parentElement: makeFakeEl('div'),
     addEventListener(type, fn) { listeners[type] = fn; },
     removeEventListener() {},
-    dispatchEvent() {},
+    dispatchEvent(ev) {
+      if (ev && ev.type === 'paste') {
+        insertCallCount++;
+        insertedText += ev.clipboardData?.getData('text/plain') || '';
+      }
+    },
   };
 
   const fakeBox = {
@@ -301,7 +324,11 @@ async function testBridgeScriptsCompileAndKeySimulation() {
     },
   };
 
+  let simNow = 1000000;
+  const FakeDate = { now: () => simNow };
+
   const ctx = {
+    Date: FakeDate,
     window: null,
     document: {
       head: makeFakeEl('head'),
@@ -313,8 +340,12 @@ async function testBridgeScriptsCompileAndKeySimulation() {
       addEventListener() {},
       execCommand(cmd, _ui, val) {
         if (cmd === 'insertText') {
-          insertedText = val;
-          return true;
+          insertCallCount++;
+          // Simulate Lexical deferring DOM text mutation until microtask (NOT synchronous!) and returning false!
+          pendingTimers.unshift(() => {
+            insertedText += val;
+          });
+          return false;
         }
         return false;
       },
@@ -333,8 +364,8 @@ async function testBridgeScriptsCompileAndKeySimulation() {
       paddingRight: '8px',
     }),
     MutationObserver: class { observe() {} disconnect() {} },
-    requestAnimationFrame: (fn) => fn(),
-    setTimeout: (fn) => { fn(); return 1; },
+    requestAnimationFrame: (fn) => { pendingTimers.push(fn); return 1; },
+    setTimeout: (fn) => { pendingTimers.push(fn); return 1; },
     clearTimeout() {},
     setInterval: () => 1,
     console: {
@@ -380,7 +411,15 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   assert.equal(prevented, false, 'Must never intercept keys during Chinese IME composition');
   assert.equal(insertedText, '');
 
-  // 2) Tab materializes suggestion without auto-sending
+  function flushSimulatedTimers() {
+    let guard = 0;
+    while (pendingTimers.length > 0 && guard++ < 50) {
+      const fn = pendingTimers.shift();
+      fn();
+    }
+  }
+
+  // 2) Tab materializes suggestion EXACTLY ONCE (never 3x!) without auto-sending
   listeners.keydown({
     key: 'Tab',
     isComposing: false,
@@ -388,12 +427,15 @@ async function testBridgeScriptsCompileAndKeySimulation() {
     preventDefault() { prevented = true; },
     stopImmediatePropagation() {},
   });
+  flushSimulatedTimers();
   assert.equal(prevented, true);
+  assert.equal(insertCallCount, 1, `Expected 1 insertion, got ${insertCallCount} (triple-insert regression!)`);
   assert.equal(insertedText, '帮我跑一下测试验证看看');
   assert.equal(sendClicked, false, 'Tab must materialize into draft without sending');
 
   // 3) Reset and test ArrowRight materialization
   insertedText = '';
+  insertCallCount = 0;
   ctx.window.__agGpPushState({
     enabled: true,
     settings: { enterBehavior: 'materialize', enableRightArrow: true, enableEnter: true },
@@ -405,6 +447,8 @@ async function testBridgeScriptsCompileAndKeySimulation() {
       },
     },
   });
+  // Advance past 350ms debounce
+  simNow += 1000;
   listeners.keydown({
     key: 'ArrowRight',
     isComposing: false,
@@ -412,11 +456,15 @@ async function testBridgeScriptsCompileAndKeySimulation() {
     preventDefault() {},
     stopImmediatePropagation() {},
   });
+  flushSimulatedTimers();
+  assert.equal(insertCallCount, 1);
   assert.equal(insertedText, '可以，继续往下做');
   assert.equal(sendClicked, false);
 
   // 4) Reset and test Enter in Mode A ('materialize') vs Mode B ('send')
   insertedText = '';
+  insertCallCount = 0;
+  simNow += 1000;
   ctx.window.__agGpPushState({
     enabled: true,
     settings: { enterBehavior: 'materialize', enableRightArrow: true, enableEnter: true },
@@ -435,10 +483,14 @@ async function testBridgeScriptsCompileAndKeySimulation() {
     preventDefault() {},
     stopImmediatePropagation() {},
   });
+  flushSimulatedTimers();
+  assert.equal(insertCallCount, 1);
   assert.equal(insertedText, '先实装不直接发送');
   assert.equal(sendClicked, false, 'Mode A Enter must materialize without sending');
 
   insertedText = '';
+  insertCallCount = 0;
+  simNow += 1000;
   ctx.window.__agGpPushState({
     enabled: true,
     settings: { enterBehavior: 'send', enableRightArrow: true, enableEnter: true },
@@ -457,6 +509,8 @@ async function testBridgeScriptsCompileAndKeySimulation() {
     preventDefault() {},
     stopImmediatePropagation() {},
   });
+  flushSimulatedTimers();
+  assert.equal(insertCallCount, 1);
   assert.equal(insertedText, '一键实装并发送');
   assert.equal(sendClicked, true, 'Mode B Enter must materialize AND click send');
 

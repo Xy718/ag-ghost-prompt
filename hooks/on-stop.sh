@@ -27,7 +27,7 @@ if [ -x "$NODE_RUNNER" ] && [ -f "$CLI_SCRIPT" ] && [ -n "$PAYLOAD" ]; then
         child.unref();
       }
     } catch {}
-  ' "$PAYLOAD" "$CLI_SCRIPT" >/dev/null 2>&1 &
+  ' "$PAYLOAD" "$CLI_SCRIPT" </dev/null >/dev/null 2>&1 &
 fi
 
 printf '{"decision":"allow"}\n'

@@ -1,5 +1,7 @@
 (() => {
-  if (window.__agGpComposerMounted) return;
+  if (typeof window.__agGpCleanup === 'function') {
+    try { window.__agGpCleanup(); } catch {}
+  }
   window.__agGpComposerMounted = true;
 
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -151,7 +153,7 @@
     if (!editorEl || !suggestionText) return false;
     editorEl.focus({ preventScroll: true });
 
-    // Clear selection inside empty editor
+    // Place collapsed caret inside empty Lexical root if focus wasn't inside yet
     try {
       const sel = window.getSelection();
       if (sel && !editorEl.contains(sel.anchorNode)) {
@@ -163,52 +165,54 @@
       }
     } catch {}
 
-    // Method 1: Native execCommand('insertText') triggers Blink textInput event which Lexical's
-    // root textInput listener handles natively (updates TextNode, React state, Send button, and Undo stack).
-    let inserted = false;
+    // IMPORTANT: Lexical reconciles DOM asynchronously inside microtasks!
+    // Never chain execCommand + paste + beforeinput synchronously, or Lexical will queue 3 insertions!
+    // Dispatch ONLY native execCommand('insertText') first, then verify AFTER 60ms reconciliation.
+    let execAttempted = false;
     try {
-      inserted = document.execCommand('insertText', false, suggestionText);
+      if (typeof document.execCommand === 'function') {
+        document.execCommand('insertText', false, suggestionText);
+        execAttempted = true;
+      }
     } catch {}
 
     const checkText = () => (editorEl.textContent || '').replace(/[\u200b\ufeff]/g, '').trim();
 
-    // Method 2 fallback: Synthetic plain-text ClipboardEvent('paste') (supported by Ozb forcePlainTextPaste: true)
-    if (!inserted || !checkText()) {
-      try {
-        const dt = new DataTransfer();
-        dt.setData('text/plain', suggestionText);
-        const pasteEv = new ClipboardEvent('paste', {
-          clipboardData: dt,
-          bubbles: true,
-          cancelable: true,
-        });
-        editorEl.dispatchEvent(pasteEv);
-      } catch {}
-    }
-
-    // Method 3 fallback: InputEvent('beforeinput')
-    if (!checkText()) {
-      try {
-        const bi = new InputEvent('beforeinput', {
-          inputType: 'insertText',
-          data: suggestionText,
-          bubbles: true,
-          cancelable: true,
-        });
-        editorEl.dispatchEvent(bi);
-      } catch {}
-    }
-
-    if (shouldAutoSend) {
+    const triggerSendIfRequested = () => {
+      if (!shouldAutoSend) return;
       requestAnimationFrame(() => {
         setTimeout(() => {
           const sendBtn = box.querySelector('[data-testid="send-button"]:not([disabled])');
-          if (sendBtn) {
-            sendBtn.click();
-          }
-        }, 36);
+          if (sendBtn) sendBtn.click();
+        }, 40);
       });
+    };
+
+    if (!execAttempted) {
+      try {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', suggestionText);
+        editorEl.dispatchEvent(
+          new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })
+        );
+      } catch {}
+      triggerSendIfRequested();
+      return true;
     }
+
+    // Async fallback ONLY if Lexical is STILL empty after microtask + frame flush (60ms)
+    setTimeout(() => {
+      if (!checkText() && isLexicalEditorEmpty(box, editorEl)) {
+        try {
+          const dt = new DataTransfer();
+          dt.setData('text/plain', suggestionText);
+          editorEl.dispatchEvent(
+            new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true })
+          );
+        } catch {}
+      }
+      triggerSendIfRequested();
+    }, 60);
 
     return true;
   }
@@ -339,6 +343,7 @@
       isComposing: false,
       activeSuggestion: '',
       activeStepIndex: -1,
+      lastMaterializedAt: 0,
       showing: false,
       cleanup() {},
     };
@@ -364,6 +369,14 @@
 
     const onKeyDownCapture = (e) => {
       if (!inst.showing || !inst.activeSuggestion) return;
+      if (e.repeat) {
+        if (e.key === 'Tab' || e.key === 'ArrowRight' || e.key === 'Enter') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+        return;
+      }
+      if (Date.now() - inst.lastMaterializedAt < 350) return;
       if (inst.isComposing || e.isComposing || e.keyCode === 229) return;
       if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
       if (isAutocompleteMenuOpen(inst.editorEl)) return;
@@ -398,10 +411,12 @@
       if (canTab || canRight || canEnter) {
         e.preventDefault();
         e.stopImmediatePropagation();
+        inst.lastMaterializedAt = Date.now();
         const textToInsert = inst.activeSuggestion;
         const dKey = `${inst.conversationId}:${inst.activeStepIndex}`;
         localDismissedKeys.add(dKey);
         inst.showing = false;
+        inst.activeSuggestion = '';
         renderComposerInstance(inst);
 
         const shouldAutoSend = canEnter && cfg.enterBehavior === 'send';
@@ -664,7 +679,19 @@
   window.addEventListener('resize', scheduleSync);
   window.addEventListener('popstate', scheduleSync);
   document.addEventListener('focusin', scheduleSync);
-  setInterval(syncAllComposers, 1100);
+  const pollTimer = setInterval(syncAllComposers, 1100);
+
+  window.__agGpCleanup = () => {
+    obs.disconnect();
+    clearInterval(pollTimer);
+    window.removeEventListener('resize', scheduleSync);
+    window.removeEventListener('popstate', scheduleSync);
+    document.removeEventListener('focusin', scheduleSync);
+    for (const inst of composers.values()) {
+      inst.cleanup();
+    }
+    composers.clear();
+  };
 
   syncAllComposers();
   sendBridgeCmd({ cmd: 'sync' });

@@ -81,23 +81,23 @@ export function readRecentTurnContext(transcriptPath) {
 
     if (userTurns.length === 0 && !latestAssistantReply) return null;
 
-    // Trim long assistant markdown while preserving both the opening summary and the closing questions/next-steps!
+    // Trim long assistant markdown tightly for fast TTFT while preserving opening & closing intent
     let compactAssistant = latestAssistantReply;
-    if (compactAssistant.length > 1400) {
+    if (compactAssistant.length > 760) {
       compactAssistant =
-        compactAssistant.slice(0, 500) +
-        '\n...(中间省略)...\n' +
-        compactAssistant.slice(-850);
+        compactAssistant.slice(0, 240) +
+        '\n...(略)...\n' +
+        compactAssistant.slice(-480);
     }
 
-    const tailSlice = latestAssistantReply.slice(-500);
+    const tailSlice = latestAssistantReply.slice(-450);
     const asksChoiceOrConfirm =
       /[?？]/.test(tailSlice) ||
       /(?:确认|选择|告诉我|是否|需要我|方案\s*[AB12]|1\.\s+.*2\.\s+)/s.test(tailSlice);
 
     return {
       lastStepIndex,
-      recentUserMessages: userTurns.slice(-3).map((u) => u.text.slice(0, 350)),
+      recentUserMessages: userTurns.slice(-2).map((u) => u.text.slice(0, 220)),
       latestAssistantReply: compactAssistant,
       asksChoiceOrConfirm,
     };
@@ -141,7 +141,7 @@ export function sanitizeSuggestedPlaceholder(rawText, profile) {
 
 export function buildPredictionPrompts({ turnContext, profile, customStyleNotes = '' }) {
   const examplesBlock = (profile?.examples || [])
-    .slice(0, 10)
+    .slice(0, 6)
     .map((ex, i) => `${i + 1}. ${ex}`)
     .join('\n');
 
@@ -214,6 +214,11 @@ export async function generatePredictionForConversation({
     }
   }
 
+  // Brief settle pause when triggered from Stop hook so final PLANNER_RESPONSE is flushed to transcript.jsonl
+  if (!skipDelay && !mockTurnContext) {
+    await sleep(140);
+  }
+
   const resolvedTranscript = mockTurnContext ? '' : resolveTranscriptPath(id, transcriptPath);
   const turnContext = mockTurnContext || readRecentTurnContext(resolvedTranscript);
   if (!turnContext) {
@@ -226,7 +231,7 @@ export async function generatePredictionForConversation({
     if (existing && existing.stepIndex === stepIndex && existing.status === 'ready' && existing.suggestion) {
       return { ok: true, cached: true, prediction: existing };
     }
-    if (!tryAcquireTurnLock(id, stepIndex)) {
+    if (existing?.status !== 'error' && !tryAcquireTurnLock(id, stepIndex, 18000)) {
       return { ok: false, reason: 'already_inflight' };
     }
   }

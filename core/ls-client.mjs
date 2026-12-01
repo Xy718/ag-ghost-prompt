@@ -8,6 +8,7 @@ import http from 'node:http';
 import https from 'node:https';
 import {
   LS_ENDPOINT_PATH,
+  LS_VERIFIED_ENDPOINT_PATH,
   readJsonSafe,
   writeJsonAtomic,
 } from './state-store.mjs';
@@ -68,13 +69,14 @@ function rawHttpPost({ protocol, host = '127.0.0.1', port, path, headers, bodyTe
   });
 }
 
-async function probeEndpointCandidate(port, csrf) {
+async function probeEndpointCandidate(port, csrf, preferredProtocol = 'https') {
   if (!port || !csrf) return null;
-  for (const protocol of ['http', 'https']) {
+  const order = preferredProtocol === 'http' ? ['http', 'https'] : ['https', 'http'];
+  for (const protocol of order) {
     try {
       await rawHttpPost({
         protocol,
-        port,
+        port: Number(port),
         path: `${LS_SERVICE_PREFIX}GetCascadeModelConfigData`,
         headers: { 'x-codeium-csrf-token': csrf },
         bodyText: '{}',
@@ -123,43 +125,61 @@ function discoverFromProcessTable() {
 }
 
 export async function resolveLsEndpoint() {
-  // 1. Environment variables (present inside Antigravity shell / hooks)
+  // 1. Environment variables (present inside Antigravity shell)
   const envAddr = process.env.ANTIGRAVITY_LS_ADDRESS || '';
   const envCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN || '';
   if (envAddr && envCsrf) {
-    const m = envAddr.match(/^(?:https?:\/\/)?([^:/]+):(\d+)/);
+    const m = envAddr.match(/^(https?:\/\/)?([^:/]+):(\d+)/);
     if (m) {
-      const ok = await probeEndpointCandidate(Number(m[2]), envCsrf);
+      const hintProto = m[1]?.startsWith('https') ? 'https' : 'http';
+      const ok = await probeEndpointCandidate(Number(m[3]), envCsrf, hintProto);
       if (ok) {
-        writeJsonAtomic(LS_ENDPOINT_PATH, ok, 0o600);
+        writeJsonAtomic(LS_VERIFIED_ENDPOINT_PATH, ok, 0o600);
         return ok;
       }
     }
   }
 
-  // 2. Cached endpoint file written by Electron bridge or previous call
-  const saved = readJsonSafe(LS_ENDPOINT_PATH, null);
-  if (saved?.port && saved?.csrf) {
-    try {
-      await rawHttpPost({
-        protocol: saved.protocol || 'http',
-        port: Number(saved.port),
-        path: `${LS_SERVICE_PREFIX}GetCascadeModelConfigData`,
-        headers: { 'x-codeium-csrf-token': saved.csrf },
-        bodyText: '{}',
-        timeoutMs: 1500,
-      });
-      return saved;
-    } catch {}
+  // 2. Verified endpoint cache (fast path for Stop hook & background triggers)
+  const verified = readJsonSafe(LS_VERIFIED_ENDPOINT_PATH, null);
+  const bridgeHint = readJsonSafe(LS_ENDPOINT_PATH, null);
+
+  if (
+    verified?.port &&
+    verified?.csrf &&
+    (!bridgeHint?.port || (Number(verified.port) === Number(bridgeHint.port) && verified.csrf === bridgeHint.csrf))
+  ) {
+    const ok = await probeEndpointCandidate(verified.port, verified.csrf, verified.protocol || 'https');
+    if (ok) {
+      if (ok.protocol !== verified.protocol) {
+        writeJsonAtomic(LS_VERIFIED_ENDPOINT_PATH, ok, 0o600);
+      }
+      return ok;
+    }
   }
 
-  // 3. Process scan fallback (ps + lsof)
+  // 3. Bridge-synced endpoint file (always probe BOTH https and http — getLsPort() is HTTPS!)
+  if (bridgeHint?.port && bridgeHint?.csrf) {
+    const ok = await probeEndpointCandidate(bridgeHint.port, bridgeHint.csrf, 'https');
+    if (ok) {
+      writeJsonAtomic(LS_VERIFIED_ENDPOINT_PATH, ok, 0o600);
+      return ok;
+    }
+  }
+
+  // 4. Fallback: try previous verified endpoint even if bridgeHint differed
+  if (verified?.port && verified?.csrf) {
+    const ok = await probeEndpointCandidate(verified.port, verified.csrf, verified.protocol || 'https');
+    if (ok) return ok;
+  }
+
+  // 5. Process scan fallback (ps + lsof)
   const procCandidates = discoverFromProcessTable();
   for (const cand of procCandidates) {
-    const verified = await probeEndpointCandidate(cand.port, cand.csrf);
-    if (verified) {
-      writeJsonAtomic(LS_ENDPOINT_PATH, verified, 0o600);
-      return verified;
+    const ok = await probeEndpointCandidate(cand.port, cand.csrf, 'https');
+    if (ok) {
+      writeJsonAtomic(LS_VERIFIED_ENDPOINT_PATH, ok, 0o600);
+      return ok;
     }
   }
 
@@ -204,15 +224,18 @@ export async function callConversationRpc(method, body = {}, timeoutMs = 6000) {
 function scoreModelForFastPrediction(item) {
   const id = String(item.modelId || '').toLowerCase();
   const label = String(item.label || '').toLowerCase();
-  if (id.includes('orchestrator')) return 999;
-  if (id.includes('carbon-low') || id.includes('flash-lite')) return 1;
-  if (id.includes('flash') && id.includes('low')) return 2;
-  if (id.includes('carbon-medium') || id.includes('flash')) return 3;
-  if (id.includes('hydrogen-low') || label.includes('gemini') && id.includes('low')) return 4;
-  if (id.includes('neon-low')) return 5;
-  if (id.includes('low')) return 6;
-  if (id.includes('medium')) return 10;
-  return 20;
+  if (id.includes('orchestrator') || id.includes('image') || id.includes('tab_')) return 999;
+  if (id === 'gemini-3.5-flash-lite') return 1;
+  if (id === 'gemini-3.1-flash-lite') return 2;
+  if (id === 'gemini-2.5-flash-lite') return 3;
+  if (id.includes('flash-lite')) return 4;
+  if (id.includes('carbon-low')) return 5;
+  if (id.includes('sonnet') && id.includes('low')) return 6;
+  if (id.includes('flash')) return 7;
+  if (id.includes('hydrogen-low')) return 8;
+  if (id.includes('low')) return 10;
+  if (id.includes('medium')) return 20;
+  return 30;
 }
 
 export async function listAvailableFastModels() {
@@ -223,16 +246,43 @@ export async function listAvailableFastModels() {
     return cachedModels.models;
   }
 
-  const res = await callLsRpc('GetCascadeModelConfigData', {}, 5000);
-  const rawList = res?.clientModelConfigs || res?.userStatus?.cascadeModelConfigData?.clientModelConfigs || [];
-  const models = rawList
-    .map((cfg) => ({
-      label: cfg?.label || cfg?.modelId || 'Unknown Model',
-      modelId: cfg?.modelId || '',
-      enumModel: cfg?.modelOrAlias?.model || cfg?.modelOrAlias?.alias || '',
-    }))
-    .filter((m) => m.enumModel && !m.modelId.includes('orchestrator'))
-    .sort((a, b) => scoreModelForFastPrediction(a) - scoreModelForFastPrediction(b));
+  const byEnum = new Map();
+
+  // 1. Query GetAvailableModels first — exposes ultra-fast Gemini 3.5/3.1 Flash Lite (~0.8s latency!)
+  try {
+    const availRes = await callLsRpc('GetAvailableModels', {}, 4000);
+    const modelsMap = availRes?.response?.models || availRes?.models || {};
+    for (const [modelId, info] of Object.entries(modelsMap)) {
+      if (!info || !info.model) continue;
+      if (modelId.includes('image') || modelId.startsWith('tab_') || modelId.includes('orchestrator')) continue;
+      byEnum.set(info.model, {
+        label: info.displayName ? `${info.displayName} (${modelId})` : modelId,
+        modelId,
+        enumModel: info.model,
+      });
+    }
+  } catch {}
+
+  // 2. Merge GetCascadeModelConfigData as fallback
+  try {
+    const res = await callLsRpc('GetCascadeModelConfigData', {}, 4000);
+    const rawList = res?.clientModelConfigs || res?.userStatus?.cascadeModelConfigData?.clientModelConfigs || [];
+    for (const cfg of rawList) {
+      const enumModel = cfg?.modelOrAlias?.model || cfg?.modelOrAlias?.alias || '';
+      if (!enumModel || byEnum.has(enumModel)) continue;
+      const modelId = cfg?.modelId || '';
+      if (modelId.includes('orchestrator')) continue;
+      byEnum.set(enumModel, {
+        label: cfg?.label || modelId || 'Unknown Model',
+        modelId,
+        enumModel,
+      });
+    }
+  } catch {}
+
+  const models = Array.from(byEnum.values()).sort(
+    (a, b) => scoreModelForFastPrediction(a) - scoreModelForFastPrediction(b)
+  );
 
   cachedModels = { key: epKey, fetchedAt: Date.now(), models };
   return models;
@@ -255,14 +305,14 @@ export async function generateViaLanguageServer({ systemPrompt, prompt, preferre
   }
   if (tryChain.length === 0) {
     tryChain.push({
-      label: 'Gemini 4 Carbon (Low)',
-      modelId: 'gemini-4-carbon-low',
-      enumModel: 'MODEL_PLACEHOLDER_M438',
+      label: 'Gemini 3.5 Flash Lite',
+      modelId: 'gemini-3.5-flash-lite',
+      enumModel: 'MODEL_PLACEHOLDER_M198',
     });
   }
 
   let lastErr = null;
-  for (let i = 0; i < Math.min(2, tryChain.length); i++) {
+  for (let i = 0; i < Math.min(3, tryChain.length); i++) {
     const candidate = tryChain[i];
     const t0 = Date.now();
     try {
@@ -273,7 +323,7 @@ export async function generateViaLanguageServer({ systemPrompt, prompt, preferre
           systemPrompt,
           prompt,
         },
-        i === 0 ? 15000 : 22000
+        i === 0 ? 7000 : 14000
       );
       const text = String(res?.response || '').trim();
       if (text) {
