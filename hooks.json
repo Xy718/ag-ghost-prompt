@@ -1,5 +1,12 @@
 {
-  "gp-predict-on-stop": {
+  "gp-lifecycle": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./hooks/on-pre-invocation.sh",
+        "timeout": 5
+      }
+    ],
     "Stop": [
       {
         "type": "command",

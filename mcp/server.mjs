@@ -178,6 +178,8 @@ const TOOLS = [
       type: 'object',
       properties: {
         enabled: { type: 'boolean' },
+        triggerPolicy: { type: 'string', enum: ['smart', 'strict', 'always'] },
+        contextHistoryCount: { type: 'number', description: '注入最近 X 轮上下文数量（默认 10，范围 1~30）' },
         enterBehavior: { type: 'string', enum: ['materialize', 'send'] },
         enableRightArrow: { type: 'boolean' },
         delayMs: { type: 'number' },
@@ -241,6 +243,8 @@ async function handleToolCall(name, args = {}) {
         commonOpeners: snap.profile.traits.commonOpeners,
       },
       settings: {
+        triggerPolicy: snap.settings.triggerPolicy,
+        contextHistoryCount: snap.settings.contextHistoryCount,
         enterBehavior: snap.settings.enterBehavior,
         enableRightArrow: snap.settings.enableRightArrow,
         delayMs: snap.settings.delayMs,
@@ -248,7 +252,9 @@ async function handleToolCall(name, args = {}) {
       },
       stats: {
         generatedCount: snap.stats.generatedCount,
+        skippedCount: snap.stats.skippedCount,
         acceptedCount: snap.stats.acceptedCount,
+        ignoredCount: snap.stats.ignoredCount,
         acceptedByKey: snap.stats.acceptedByKey,
         avgLatencyMs: snap.stats.avgLatencyMs,
       },

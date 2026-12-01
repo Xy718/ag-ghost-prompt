@@ -1,8 +1,7 @@
 /**
- * AG Ghost Prompt - Turn Context Extractor & Follow-up Message Predictor
- * Reads the finished session turn, settles any prior unaccepted suggestion as 'ignored'
- * (paired with what the user actually typed!), blends the evolving personal style profile,
- * and publishes a natural single-line placeholder suggestion.
+ * AG Ghost Prompt - Multi-Turn Context Extractor & Selective High-Confidence Predictor
+ * - Feeds configurable recent X turns (default 10) so full session arc & constraints stay intact
+ * - Supports smart selective suppression ('smart' / 'strict' / 'always') so low-value/closed turns stay quiet
  */
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -17,10 +16,11 @@ import {
   getSettings,
   getStats,
   isEffectiveEnabled,
-  markPredictionFeedback,
   recordGeneratedStat,
+  recordSkippedStat,
   sanitizeConvId,
   savePrediction,
+  settlePredictionOnSend,
   tryAcquireTurnLock,
 } from './state-store.mjs';
 import {
@@ -43,12 +43,13 @@ export function resolveTranscriptPath(conversationId, explicitPath = '') {
   return existsSync(candidate) ? candidate : '';
 }
 
-export function readRecentTurnContext(transcriptPath) {
+export function readRecentTurnContext(transcriptPath, historyCount = 10) {
   if (!transcriptPath || !existsSync(transcriptPath)) return null;
+  const limitTurns = Math.max(1, Math.min(30, Number(historyCount) || 10));
   try {
     const st = statSync(transcriptPath);
     if (st.size <= 0) return null;
-    const maxTail = 512 * 1024;
+    const maxTail = 1536 * 1024; // 1.5 MB tail to comfortably span 10~30 multi-tool turns
     let raw = '';
     if (st.size <= maxTail) {
       raw = readFileSync(transcriptPath, 'utf-8');
@@ -59,8 +60,9 @@ export function readRecentTurnContext(transcriptPath) {
       if (nl !== -1) raw = raw.slice(nl + 1);
     }
 
-    const userTurns = [];
-    let latestAssistantReply = '';
+    // Group into paired turns: [{ stepIndex, userText, assistantReply }]
+    const turns = [];
+    let currentTurn = null;
     let lastStepIndex = 0;
 
     for (const line of raw.split('\n')) {
@@ -72,42 +74,107 @@ export function readRecentTurnContext(transcriptPath) {
           lastStepIndex = Math.max(lastStepIndex, entry.step_index);
         }
         if (entry.type === 'USER_INPUT') {
+          if (entry.source && entry.source !== 'USER_EXPLICIT') continue;
           const text = extractUserRequestText(entry.content || '');
-          if (text) userTurns.push({ stepIndex: entry.step_index ?? 0, text });
+          if (!text) continue;
+          if (currentTurn) turns.push(currentTurn);
+          currentTurn = {
+            stepIndex: entry.step_index ?? 0,
+            userText: text,
+            assistantReply: '',
+          };
         } else if (entry.type === 'PLANNER_RESPONSE') {
           const resp = String(entry.response || entry.content || '').trim();
           if (resp) {
-            latestAssistantReply = redactSecrets(resp);
+            const cleanResp = redactSecrets(resp);
+            if (currentTurn) {
+              currentTurn.assistantReply = cleanResp;
+            } else {
+              currentTurn = {
+                stepIndex: entry.step_index ?? 0,
+                userText: '',
+                assistantReply: cleanResp,
+              };
+            }
           }
         }
       } catch {}
     }
+    if (currentTurn) turns.push(currentTurn);
+    if (turns.length === 0) return null;
 
-    if (userTurns.length === 0 && !latestAssistantReply) return null;
+    const selectedTurns = turns.slice(-limitTurns);
+    const latestTurn = selectedTurns[selectedTurns.length - 1];
+    const latestAssistantReply = latestTurn.assistantReply || '';
 
     let compactAssistant = latestAssistantReply;
-    if (compactAssistant.length > 760) {
+    if (compactAssistant.length > 820) {
       compactAssistant =
-        compactAssistant.slice(0, 240) +
+        compactAssistant.slice(0, 260) +
         '\n...(略)...\n' +
-        compactAssistant.slice(-480);
+        compactAssistant.slice(-520);
     }
 
-    const tailSlice = latestAssistantReply.slice(-450);
+    const tailSlice = latestAssistantReply.slice(-460);
     const asksChoiceOrConfirm =
       /[?？]/.test(tailSlice) ||
-      /(?:确认|选择|告诉我|是否|需要我|方案\s*[AB12]|1\.\s+.*2\.\s+)/s.test(tailSlice);
+      /(?:确认|选择|告诉我|是否|需要我|要不要|方案\s*[AB12]|1\.\s+.*2\.\s+)/s.test(tailSlice);
+
+    const hasActionableFollowupCue =
+      asksChoiceOrConfirm ||
+      /(?:Cmd\s*\+\s*R|重启|运行|执行|验证|测试|报错|失败|下一步|待确认|你可以|试试)/i.test(tailSlice);
+
+    const conversationArc = selectedTurns.map((t, idx) => {
+      const isLast = idx === selectedTurns.length - 1;
+      const uClip = (t.userText || '').replace(/\s*\n+\s*/g, ' ').slice(0, isLast ? 340 : 180);
+      if (isLast) {
+        return { user: uClip, assistant: compactAssistant, isLast: true };
+      }
+      // Keep a concise 1-line summary of what AI answered in earlier turns so user references ("12都可以", "去掉") have context
+      const firstLine = (t.assistantReply || '')
+        .split(/\r?\n/)
+        .map((l) => l.replace(/^#+\s*/, '').trim())
+        .find((l) => l.length >= 4) || '';
+      return {
+        user: uClip,
+        assistantBrief: firstLine.slice(0, 95),
+        isLast: false,
+      };
+    });
 
     return {
       lastStepIndex,
-      latestUserRaw: userTurns.length > 0 ? userTurns[userTurns.length - 1].text : '',
-      recentUserMessages: userTurns.slice(-2).map((u) => u.text.slice(0, 220)),
+      turnCountIncluded: selectedTurns.length,
+      latestUserRaw: latestTurn.userText || '',
+      recentUserMessages: selectedTurns.map((t) => t.userText.slice(0, 240)).filter(Boolean),
+      conversationArc,
       latestAssistantReply: compactAssistant,
       asksChoiceOrConfirm,
+      hasActionableFollowupCue,
     };
   } catch {
     return null;
   }
+}
+
+const SKIP_SENTINEL_RE = /^(?:\[?(?:NONE|SKIP|NULL|NO_SUGGESTION|EMPTY)\]?|无|无需建议|不生成)$/i;
+
+const FILLER_ATOM = '(?:好的|好|嗯|行|可以|明白了|知道了|我明白了|我知道了|收到|谢谢你?|多谢|感谢|辛苦了|没问题|ok|okay|got\\s*it|thanks)';
+const GENERIC_FILLER_RE = new RegExp(
+  [
+    `^(?:${FILLER_ATOM}[，,、！!。.~～\\s]*){1,2}$`,
+    '^还有什么(?:可以|需要|值得)(?:优化|改进|注意)的?(?:地方|点)?吗?[？?。!]*$',
+    '^请继续(?:优化|完善)?[。!]*$',
+  ].join('|'),
+  'i'
+);
+
+export function isLowValueOrSkipOutput(text) {
+  const s = String(text || '').trim();
+  if (!s) return true;
+  if (SKIP_SENTINEL_RE.test(s)) return true;
+  if (GENERIC_FILLER_RE.test(s)) return true;
+  return false;
 }
 
 export function sanitizeSuggestedPlaceholder(rawText, profile) {
@@ -121,12 +188,16 @@ export function sanitizeSuggestedPlaceholder(rawText, profile) {
   if (lines.length === 0) return '';
   s = lines[0];
 
+  if (SKIP_SENTINEL_RE.test(s)) return '__SKIP__';
+
   s = s
     .replace(/^(?:建议(?:回复|输入|消息)?|下一句|用户(?:可能说)?|Placeholder|Draft)\s*[:：]\s*/i, '')
     .replace(/^["'“”‘’「」『』`]+|["'“”‘’「」『』`]+$/g, '')
     .replace(/\u00b7/g, '，')
     .replace(/\s{2,}/g, ' ')
     .trim();
+
+  if (isLowValueOrSkipOutput(s)) return '__SKIP__';
 
   const periodRatio = profile?.traits?.endsWithPeriodRatio ?? 0.15;
   if (periodRatio < 0.35) {
@@ -140,7 +211,13 @@ export function sanitizeSuggestedPlaceholder(rawText, profile) {
   return s;
 }
 
-export function buildPredictionPrompts({ turnContext, profile, stats, customStyleNotes = '' }) {
+export function buildPredictionPrompts({
+  turnContext,
+  profile,
+  stats,
+  customStyleNotes = '',
+  triggerPolicy = 'smart',
+}) {
   const examplesBlock = (profile?.examples || [])
     .slice(0, 6)
     .map((ex, i) => `${i + 1}. ${ex}`)
@@ -149,38 +226,65 @@ export function buildPredictionPrompts({ turnContext, profile, stats, customStyl
   const avoidList = (profile?.traits?.avoidPatterns || []).slice(0, 3);
   const acceptedRecent = (stats?.acceptedSamples || []).slice(0, 4);
 
+  const selectiveRuleBlock =
+    triggerPolicy === 'always'
+      ? ''
+      : [
+          '',
+          '【宁缺毋滥门控准则（极重要：不该出的时候只输出 NONE）】',
+          '并不是每一轮对话都需要建议 placeholder！遇到以下任意场景，请直接只输出四个大写字母 NONE（不要输出其他任何字符）：',
+          '1. 纯解释/纯问答已闭环：用户刚问了一个概念、计费、原理或逻辑问题，助手已经完整解答完毕且结尾没有任何待确认选项或待执行动作——此时用户大概率会有自己的新想法或换话题，强行猜一句只会造成视觉干扰；',
+          '2. 任务已彻底收尾完结：代码已改完验证通过、Git 已提交或用户刚说完收工确认，没有顺理成章的下一步动作；',
+          '3. 低置信度水词：如果你发现只能编出“好的明白了”、“谢谢”、“还有什么可以优化吗”这种空洞客套话，坚决输出 NONE。',
+          triggerPolicy === 'strict'
+            ? '4. 当前为【严格强意图模式】：只有当助手明确抛出了问题/选项等用户拍板，或有极其明确的紧接操作（如立即测试/重启/部署）时才输出建议，其余一律输出 NONE。'
+            : '4. 只有当助手抛出了确认项/选项待拍板，或任务正处于推进中途（如方案刚定待开发、代码刚改完待测试验收、遇到风险待决策）能高置信度预测用户下一句具体指令时，才输出建议句子！',
+        ].join('\n');
+
   const intentHint = turnContext.asksChoiceOrConfirm
-    ? '助手在回复末尾提出了确认项或选择。请站在“我（用户）”的视角，用我一贯干脆直接的口吻给出拍板或附加具体要求。'
-    : '助手刚完成了回复或改动。请站在“我（用户）”的视角，预测我紧接着最可能说的一句自然跟进话语（如验证效果、指出细节优化或推进下一步）。';
+    ? '助手在回复末尾提出了确认项、观点征询或选项。请站在“我（用户）”的视角，用我一贯干脆直接的口吻给出拍板回应或附加具体要求。'
+    : '请先按【宁缺毋滥门控准则】判断当前回合是否有明确、高价值的自然下一步动作：若任务已闭环或纯解答无下文，直接输出 NONE；若有高置信度的推进/验收指令，用我本人的说话风格输出那 1 句话。';
 
   const systemPrompt = [
     '你是输入框跟进消息预测器（类似 OpenAI Codex 的 Composer Predictions）。',
-    '唯一任务：站在【用户本人】第一人称视角，预测用户看完助手刚才的回复后，下一句最想在输入框敲出的话。',
+    '核心职责：站在【用户本人】第一人称视角，结合当前完整对话脉络，决定是否需要预测下一句输入；若需要，输出用户本人最可能敲出的那 1 句话。',
     '',
-    '【硬性铁律】',
-    '1. 只能输出最终那 1 句用户会发的话本身，不要加引号、编号、解释、前缀或换行。',
+    '【输出铁律】',
+    '1. 要么只输出 NONE（代表本轮静默不出建议），要么只输出最终那 1 句用户会发的话本身（不要引号、编号、解释、前缀或换行）。',
     '2. 角色绝对不能反：你是向 AI 提要求或拍板的【用户】，严禁出现助手客服腔或“请详细阐述…”等 AI 套话。',
     `3. 严格贴合该用户的个人说话风格画像：${profile?.traits?.promptDirective || '简短口语直给，句末不加句号'}`,
     avoidList.length > 0 ? `4. 避坑准则（从用户过往未采纳记录提炼）：${avoidList.join('；')}` : '',
     customStyleNotes ? `5. 用户补充口吻偏好：${customStyleNotes}` : '',
-    acceptedRecent.length > 0 ? `\n【该用户近期满意并直接采纳的句式风格】：${acceptedRecent.join(' / ')}` : '',
-    examplesBlock ? `\n【该用户近期真实原句样本（模仿其语气、长短与标点，内容必须贴合当前上下文）】\n${examplesBlock}` : '',
+    selectiveRuleBlock,
+    acceptedRecent.length > 0 ? `\n【该用户近期满意并直接采纳的句式】：${acceptedRecent.join(' / ')}` : '',
+    examplesBlock ? `\n【该用户近期真实原句样本（仅模仿语气、长短与标点，内容必须贴合当前会话脉络）】\n${examplesBlock}` : '',
   ]
     .filter(Boolean)
     .join('\n');
 
-  const historyText = turnContext.recentUserMessages
-    .map((m, idx) => `[用户第 ${idx + 1} 条]: ${m}`)
-    .join('\n');
+  let arcLines = [];
+  if (Array.isArray(turnContext.conversationArc) && turnContext.conversationArc.length > 0) {
+    for (let i = 0; i < turnContext.conversationArc.length; i++) {
+      const item = turnContext.conversationArc[i];
+      const idxLabel = i + 1;
+      if (item.isLast) {
+        if (item.user) arcLines.push(`[第 ${idxLabel} 轮 - 我刚刚发的消息]: ${item.user}`);
+        arcLines.push(`[第 ${idxLabel} 轮 - 助手刚刚结束的回复]:\n${item.assistant || '（已完成任务）'}`);
+      } else {
+        if (item.user) arcLines.push(`[第 ${idxLabel} 轮 - 我]: ${item.user}`);
+        if (item.assistantBrief) arcLines.push(`[第 ${idxLabel} 轮 - 助手摘要]: ${item.assistantBrief}`);
+      }
+    }
+  } else {
+    arcLines = (turnContext.recentUserMessages || []).map((m, idx) => `[用户第 ${idx + 1} 条]: ${m}`);
+    arcLines.push('', '[助手刚刚结束的回复]:', turnContext.latestAssistantReply || '（已完成任务）');
+  }
 
   const prompt = [
-    '=== 当前会话上下文 ===',
-    historyText,
+    `=== 当前会话最近 ${turnContext.turnCountIncluded || turnContext.recentUserMessages?.length || 1} 轮完整上下文脉络 ===`,
+    ...arcLines,
     '',
-    '[助手刚刚结束的回复]:',
-    turnContext.latestAssistantReply || '（已完成任务）',
-    '',
-    `=== 预测指引 ===\n${intentHint}\n直接输出我下一句要发的话：`,
+    `=== 预测指引 ===\n${intentHint}\n输出（NONE 或我下一句要发的话）：`,
   ].join('\n');
 
   return { systemPrompt, prompt };
@@ -212,6 +316,7 @@ export async function generatePredictionForConversation({
 
   const settings = getSettings();
   const startedTurnEndAt = Date.now();
+  const effectivePolicy = force ? 'always' : (settings.triggerPolicy || 'smart');
 
   if (!force && id !== 'sandbox-preview-00000000') {
     const isSub = await isSubagentConversation(id);
@@ -225,7 +330,8 @@ export async function generatePredictionForConversation({
   }
 
   const resolvedTranscript = mockTurnContext ? '' : resolveTranscriptPath(id, transcriptPath);
-  const turnContext = mockTurnContext || readRecentTurnContext(resolvedTranscript);
+  const turnContext =
+    mockTurnContext || readRecentTurnContext(resolvedTranscript, settings.contextHistoryCount || 10);
   if (!turnContext) {
     return { ok: false, reason: 'empty_transcript_context' };
   }
@@ -233,23 +339,30 @@ export async function generatePredictionForConversation({
   const stepIndex = turnContext.lastStepIndex || 0;
   const existing = getPrediction(id);
 
-  // Implicit negative feedback ("不采纳就是忽略，不管怎么忽略的"):
-  // If a prior turn's prediction was left unaccepted (or already marked ignored when typing started)
-  // and the user moved on with their own message, settle it as 'ignored' and record what they actually said!
-  if (!mockTurnContext && existing && existing.stepIndex < stepIndex && existing.suggestion) {
-    const actualSaid = turnContext.latestUserRaw || '';
-    if (actualSaid && actualSaid.trim() !== existing.suggestion.trim()) {
-      markPredictionFeedback(id, 'ignore', '', actualSaid);
+  // Safety fallback if PreInvocation hook didn't catch a send (e.g. legacy session): settle any unsettled prior prediction
+  if (!mockTurnContext && existing && existing.stepIndex < stepIndex && existing.suggestion && !existing.settledAtSend) {
+    if (turnContext.latestUserRaw) {
+      settlePredictionOnSend(id, turnContext.latestUserRaw, existing.materializedKey || '');
     }
   }
 
   if (!force) {
-    if (existing && existing.stepIndex === stepIndex && existing.status === 'ready' && existing.suggestion) {
-      return { ok: true, cached: true, prediction: existing };
+    if (
+      existing &&
+      existing.stepIndex === stepIndex &&
+      (existing.status === 'ready' || existing.status === 'skipped')
+    ) {
+      return { ok: true, cached: true, skipped: existing.status === 'skipped', prediction: existing };
     }
     if (existing?.status !== 'error' && !tryAcquireTurnLock(id, stepIndex, 18000)) {
       return { ok: false, reason: 'already_inflight' };
     }
+  }
+
+  // Fast pre-LLM structural gate in 'strict' mode: if assistant neither asked a question nor left an actionable cue, skip in 0ms!
+  if (!force && effectivePolicy === 'strict' && turnContext.hasActionableFollowupCue === false) {
+    const skipped = recordSkippedStat(id, stepIndex, 'strict_no_action_cue');
+    return { ok: true, skipped: true, prediction: skipped };
   }
 
   savePrediction(id, {
@@ -266,6 +379,7 @@ export async function generatePredictionForConversation({
       profile,
       stats,
       customStyleNotes: settings.customStyleNotes || '',
+      triggerPolicy: effectivePolicy,
     });
 
     let llmRes;
@@ -286,6 +400,14 @@ export async function generatePredictionForConversation({
     }
 
     const suggestion = sanitizeSuggestedPlaceholder(llmRes.text, profile);
+    if (suggestion === '__SKIP__' || (!suggestion && effectivePolicy !== 'always')) {
+      const skipped = recordSkippedStat(id, stepIndex, 'model_selective_skip');
+      if (shouldRefreshAiPersona(profile)) {
+        enrichStyleProfileWithAI({ force: false }).catch(() => {});
+      }
+      return { ok: true, skipped: true, prediction: skipped, profile };
+    }
+
     if (!suggestion) {
       savePrediction(id, { stepIndex, status: 'empty', suggestion: '' });
       return { ok: false, reason: 'empty_model_output' };
@@ -299,7 +421,7 @@ export async function generatePredictionForConversation({
     }
 
     if (!mockTurnContext && resolvedTranscript) {
-      const latestCheck = readRecentTurnContext(resolvedTranscript);
+      const latestCheck = readRecentTurnContext(resolvedTranscript, settings.contextHistoryCount || 10);
       if (latestCheck && latestCheck.lastStepIndex > stepIndex) {
         return { ok: false, reason: 'superseded_by_newer_step' };
       }
@@ -322,7 +444,6 @@ export async function generatePredictionForConversation({
       latencyMs: llmRes.latencyMs,
     });
 
-    // Trigger non-blocking AI persona distillation in the background if due!
     if (shouldRefreshAiPersona(profile)) {
       enrichStyleProfileWithAI({ force: false }).catch(() => {});
     }

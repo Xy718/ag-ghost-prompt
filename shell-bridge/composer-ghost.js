@@ -321,6 +321,7 @@
       isComposing: false,
       activeSuggestion: '',
       activeStepIndex: -1,
+      pendingMaterializedKey: '',
       lastMaterializedAt: 0,
       showing: false,
       cleanup() {},
@@ -333,23 +334,30 @@
       sendBridgeCmd({ cmd: 'regenerate', conversationId: inst.conversationId });
     });
 
-    function markImplicitlyIgnored() {
-      if (!inst.showing || !inst.activeSuggestion || !inst.conversationId) return;
-      const dKey = `${inst.conversationId}:${inst.activeStepIndex}`;
-      if (!localDismissedKeys.has(dKey)) {
-        localDismissedKeys.add(dKey);
-        sendBridgeCmd({
-          cmd: 'feedback',
-          action: 'ignore',
-          conversationId: inst.conversationId,
-        });
-      }
-      inst.showing = false;
-      inst.activeSuggestion = '';
+    function captureSendSettlement() {
+      if (!inst.conversationId) return;
+      const outgoing = (inst.editorEl.textContent || '').replace(/[\u200b\ufeff]/g, '').trim();
+      if (!outgoing) return;
+      const keyUsed = inst.pendingMaterializedKey || '';
+      inst.pendingMaterializedKey = '';
+      sendBridgeCmd({
+        cmd: 'settle_send',
+        conversationId: inst.conversationId,
+        text: outgoing,
+        key: keyUsed,
+      });
     }
 
+    const onBoxClickCapture = (e) => {
+      const target = e.target;
+      if (!target || typeof target.closest !== 'function') return;
+      const sendBtn = target.closest('[data-testid="send-button"], .agy-send-button');
+      if (sendBtn && !sendBtn.disabled) {
+        captureSendSettlement();
+      }
+    };
+
     const onCompStart = () => {
-      markImplicitlyIgnored();
       inst.isComposing = true;
       renderComposerInstance(inst);
     };
@@ -358,11 +366,25 @@
       renderComposerInstance(inst);
     };
     const onInputOrPaste = () => {
-      markImplicitlyIgnored();
       requestAnimationFrame(() => renderComposerInstance(inst));
     };
 
     const onKeyDownCapture = (e) => {
+      // Immediate send-time settlement when user presses Enter to send a non-empty message
+      if (
+        !inst.showing &&
+        e.key === 'Enter' &&
+        !e.shiftKey &&
+        !inst.isComposing &&
+        !e.isComposing &&
+        e.keyCode !== 229 &&
+        !isAutocompleteMenuOpen(inst.editorEl) &&
+        !isLexicalEditorEmpty(inst.box, inst.editorEl)
+      ) {
+        captureSendSettlement();
+        return;
+      }
+
       if (!inst.showing || !inst.activeSuggestion) return;
       if (e.repeat) {
         if (e.key === 'Tab' || e.key === 'ArrowRight' || e.key === 'Enter') {
@@ -386,7 +408,10 @@
       if (key === 'Escape') {
         e.preventDefault();
         e.stopImmediatePropagation();
-        markImplicitlyIgnored();
+        const dKey = `${inst.conversationId}:${inst.activeStepIndex}`;
+        localDismissedKeys.add(dKey);
+        inst.showing = false;
+        inst.activeSuggestion = '';
         renderComposerInstance(inst);
         return;
       }
@@ -404,20 +429,38 @@
         localDismissedKeys.add(dKey);
         inst.showing = false;
         inst.activeSuggestion = '';
+        inst.pendingMaterializedKey = key;
         renderComposerInstance(inst);
 
         const shouldAutoSend = canEnter && cfg.enterBehavior === 'send';
         materializeIntoLexical(inst.box, inst.editorEl, textToInsert, shouldAutoSend);
 
-        sendBridgeCmd({
-          cmd: 'feedback',
-          action: 'accept',
-          key,
-          conversationId: inst.conversationId,
-        });
+        if (shouldAutoSend) {
+          inst.pendingMaterializedKey = '';
+          sendBridgeCmd({
+            cmd: 'feedback',
+            action: 'accept',
+            key,
+            conversationId: inst.conversationId,
+          });
+          sendBridgeCmd({
+            cmd: 'settle_send',
+            conversationId: inst.conversationId,
+            text: textToInsert,
+            key,
+          });
+        } else {
+          sendBridgeCmd({
+            cmd: 'feedback',
+            action: 'materialize',
+            key,
+            conversationId: inst.conversationId,
+          });
+        }
       }
     };
 
+    box.addEventListener('click', onBoxClickCapture, true);
     editorEl.addEventListener('compositionstart', onCompStart, true);
     editorEl.addEventListener('compositionend', onCompEnd, true);
     editorEl.addEventListener('beforeinput', onInputOrPaste, true);
@@ -425,6 +468,7 @@
     editorEl.addEventListener('keydown', onKeyDownCapture, true);
 
     inst.cleanup = () => {
+      box.removeEventListener('click', onBoxClickCapture, true);
       editorEl.removeEventListener('compositionstart', onCompStart, true);
       editorEl.removeEventListener('compositionend', onCompEnd, true);
       editorEl.removeEventListener('beforeinput', onInputOrPaste, true);

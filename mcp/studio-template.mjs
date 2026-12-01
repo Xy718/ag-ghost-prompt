@@ -678,8 +678,36 @@ export function buildStudioBodyHtml() {
           <section class="card">
             <div class="card-hd">
               <div>
-                <div class="card-title">快捷键与出现时机</div>
-                <div class="card-sub">输入框为空时展示淡化建议，一旦开始打字立即自动退让</div>
+                <div class="card-title">生成策略与快捷键</div>
+                <div class="card-sub">支持按需克制出词、自定义最近 X 轮目标记忆与发送时即时结算</div>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div>
+                <div class="form-label">出词克制策略（避免无意义打扰）</div>
+                <div class="form-hint">智能按需会在纯解释已答透、任务已收尾或只能编出客套水词时自动静默不出</div>
+              </div>
+              <div class="seg-group" id="seg-policy">
+                <button type="button" class="seg-btn active" data-val="smart">智能按需（推荐）</button>
+                <button type="button" class="seg-btn" data-val="strict">仅强意图</button>
+                <button type="button" class="seg-btn" data-val="always">每轮必出</button>
+              </div>
+            </div>
+
+            <div class="form-row">
+              <div>
+                <div class="form-label">当前目标上下文轮数（最近 X 条）</div>
+                <div class="form-hint">喂给预测模型的最近对话轮数（默认 10 条，范围 1 到 30 条）</div>
+              </div>
+              <div style="display:inline-flex;align-items:center;gap:6px;">
+                <div class="seg-group" id="seg-history">
+                  <button type="button" class="seg-btn" data-val="5">5</button>
+                  <button type="button" class="seg-btn active" data-val="10">10</button>
+                  <button type="button" class="seg-btn" data-val="15">15</button>
+                  <button type="button" class="seg-btn" data-val="20">20</button>
+                </div>
+                <input id="input-history-count" type="number" min="1" max="30" value="10" class="field-input" style="width:62px;height:30px;text-align:center;padding:0 6px;" title="输入 1~30 自定义条数" />
               </div>
             </div>
 
@@ -826,9 +854,11 @@ export function buildSharedControllerScript() {
       if (sChip && stats) {
         const acc = stats.acceptedCount || 0;
         const ign = stats.ignoredCount || 0;
+        const skp = stats.skippedCount || 0;
         const settled = acc + ign;
         const rateStr = settled > 0 ? ` (${Math.round((acc / settled) * 100)}% 采纳)` : '';
-        sChip.textContent = `已实装 ${acc} / 未采纳 ${ign}${rateStr}`;
+        const skpStr = skp > 0 ? ` / 静默跳过 ${skp}` : '';
+        sChip.textContent = `已实装 ${acc} / 未采纳 ${ign}${skpStr}${rateStr}`;
       }
 
       // Metrics
@@ -868,6 +898,19 @@ export function buildSharedControllerScript() {
       if (document.activeElement !== $('input-style-notes')) {
         $('input-style-notes').value = currentSettings.customStyleNotes || '';
       }
+
+      const curPolicy = currentSettings.triggerPolicy || 'smart';
+      document.querySelectorAll('#seg-policy .seg-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.val === curPolicy);
+      });
+
+      const curHist = Number(currentSettings.contextHistoryCount ?? 10);
+      if (document.activeElement !== $('input-history-count')) {
+        $('input-history-count').value = String(curHist);
+      }
+      document.querySelectorAll('#seg-history .seg-btn').forEach((b) => {
+        b.classList.toggle('active', Number(b.dataset.val) === curHist);
+      });
 
       document.querySelectorAll('#seg-enter .seg-btn').forEach((b) => {
         b.classList.toggle('active', b.dataset.val === (currentSettings.enterBehavior || 'materialize'));
@@ -954,6 +997,28 @@ export function buildSharedControllerScript() {
 
     $('toggle-right-arrow').addEventListener('change', (e) => {
       savePatch({ enableRightArrow: e.target.checked });
+    });
+
+    document.querySelectorAll('#seg-policy .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const val = btn.dataset.val;
+        const label = val === 'smart' ? '智能按需出词' : val === 'strict' ? '仅强意图出词' : '每轮必出';
+        savePatch({ triggerPolicy: val }, `已切换为${label}`);
+      });
+    });
+
+    document.querySelectorAll('#seg-history .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const n = Number(btn.dataset.val);
+        $('input-history-count').value = String(n);
+        savePatch({ contextHistoryCount: n }, `上下文轮数已设为最近 ${n} 条`);
+      });
+    });
+
+    $('input-history-count').addEventListener('change', (e) => {
+      const n = Math.max(1, Math.min(30, Math.round(Number(e.target.value) || 10)));
+      e.target.value = String(n);
+      savePatch({ contextHistoryCount: n }, `上下文轮数已设为最近 ${n} 条`);
     });
 
     document.querySelectorAll('#seg-enter .seg-btn').forEach((btn) => {

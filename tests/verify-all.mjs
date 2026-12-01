@@ -12,12 +12,33 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { homedir, userInfo } from 'node:os';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
-import { generatePredictionForConversation } from '../core/predictor.mjs';
+import {
+  generatePredictionForConversation,
+  readRecentTurnContext,
+  sanitizeSuggestedPlaceholder,
+} from '../core/predictor.mjs';
 import { resolveLsEndpoint } from '../core/ls-client.mjs';
+import {
+  PREDICTIONS_DIR,
+  STATS_PATH,
+  getPrediction,
+  getSettings,
+  markPendingMaterialized,
+  savePrediction,
+  settlePredictionOnSend,
+} from '../core/state-store.mjs';
 import { buildUserStyleProfile } from '../core/style-profiler.mjs';
 import {
   REPO_ROOT,
@@ -31,6 +52,7 @@ import {
 const RUN_NODE = join(TARGET_PLUGIN_DIR, 'bin', 'run-node.sh');
 const MCP_SERVER = join(TARGET_PLUGIN_DIR, 'mcp', 'server.mjs');
 const STOP_HOOK = join(TARGET_PLUGIN_DIR, 'hooks', 'on-stop.sh');
+const PRE_INVOCATION_HOOK = join(TARGET_PLUGIN_DIR, 'hooks', 'on-pre-invocation.sh');
 const COMPOSER_GHOST_JS = join(TARGET_PLUGIN_DIR, 'shell-bridge', 'composer-ghost.js');
 const MAIN_ENTRY_CJS = join(TARGET_PLUGIN_DIR, 'shell-bridge', 'main-entry.cjs');
 
@@ -155,11 +177,41 @@ async function testStyleProfilerAndLivePrediction() {
   assert.equal(res.ok, true, `Live prediction failed: ${res.reason || ''} ${res.error || ''}`);
   assert.ok(res.prediction?.suggestion.length >= 2, 'Generated suggestion is empty');
   assert.equal(res.prediction.suggestion.includes('\u00b7'), false, 'Suggestion must not contain middle dot');
-  console.log(`  PASS: Generated in ${res.prediction.latencyMs}ms via ${res.prediction.modelUsed} -> "${res.prediction.suggestion}"`);
+
+  // Verify configurable multi-turn context window (default 10, customizable e.g. 12)
+  assert.equal(typeof getSettings().contextHistoryCount, 'number');
+  const tmpDir = mkdtempSync(join(tmpdir(), 'gp-ctx-test-'));
+  try {
+    const fakeJsonl = join(tmpDir, 'transcript.jsonl');
+    const lines = [];
+    for (let i = 1; i <= 14; i++) {
+      lines.push(JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: i * 2 - 1, content: `<USER_REQUEST>第${i}条需求说明</USER_REQUEST>` }));
+      lines.push(JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: i * 2, response: `第${i}轮助手已完成处理，接下来要继续吗？` }));
+    }
+    writeFileSync(fakeJsonl, lines.join('\n') + '\n', 'utf-8');
+    const ctxDefault10 = readRecentTurnContext(fakeJsonl);
+    assert.equal(ctxDefault10.turnCountIncluded, 10, 'Default history window must extract 10 recent turns');
+    assert.equal(ctxDefault10.conversationArc.length, 10);
+    assert.equal(ctxDefault10.recentUserMessages[0], '第5条需求说明');
+    assert.equal(ctxDefault10.recentUserMessages[9], '第14条需求说明');
+
+    const ctxCustom12 = readRecentTurnContext(fakeJsonl, 12);
+    assert.equal(ctxCustom12.turnCountIncluded, 12, 'Custom historyCount=12 must extract 12 recent turns');
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // Verify selective NONE & low-value generic filler suppression
+  assert.equal(sanitizeSuggestedPlaceholder('NONE', profile), '__SKIP__');
+  assert.equal(sanitizeSuggestedPlaceholder('[NONE]', profile), '__SKIP__');
+  assert.equal(sanitizeSuggestedPlaceholder('好的，明白了。', profile), '__SKIP__');
+  assert.equal(sanitizeSuggestedPlaceholder('还有什么可以优化的地方吗？', profile), '__SKIP__');
+
+  console.log(`  PASS: 10-turn context window, selective NONE filter & live prediction (${res.prediction.latencyMs}ms via ${res.prediction.modelUsed} -> "${res.prediction.suggestion}")`);
 }
 
-async function testStopHookSpeed() {
-  console.log('[4/6] Testing Stop lifecycle hook non-blocking contract...');
+async function testStopAndSendTimeHooks() {
+  console.log('[4/6] Testing Stop hook & Immediate Send-Time Settlement (PreInvocation + Tab/Wipe accuracy)...');
   const t0 = Date.now();
   const out = execFileSync(STOP_HOOK, [], {
     input: JSON.stringify({
@@ -174,7 +226,49 @@ async function testStopHookSpeed() {
   const parsed = JSON.parse(out.trim());
   assert.equal(parsed.decision, 'allow');
   assert.ok(elapsed < 1200, `Stop hook took too long (${elapsed}ms)`);
-  console.log(`  PASS: Stop hook returned {"decision":"allow"} in ${elapsed}ms`);
+
+  // Case A: Tab materialize + send matching/edited draft -> immediately settles as 'accepted'
+  const convAccept = '00000000-0000-4000-8000-000000000003';
+  savePrediction(convAccept, { stepIndex: 5, status: 'ready', suggestion: '帮我跑一下测试看看结果' });
+  markPendingMaterialized(convAccept, 'Tab');
+  const settledA = settlePredictionOnSend(convAccept, '帮我跑一下测试看看结果，顺便看下日志');
+  assert.equal(settledA.status, 'accepted', 'Materialized + edited send must settle immediately as accepted');
+  assert.equal(settledA.actedKey, 'Tab');
+  assert.equal(settledA.settledAtSend, true);
+
+  // Case B: Tab materialize + wipe draft and type completely different message -> immediately settles as 'ignored'!
+  const convWiped = '00000000-0000-4000-8000-000000000004';
+  savePrediction(convWiped, { stepIndex: 6, status: 'ready', suggestion: '帮我提交一下代码' });
+  markPendingMaterialized(convWiped, 'Tab');
+  const settledB = settlePredictionOnSend(convWiped, '不对，先把端口改成 9090 再说');
+  assert.equal(settledB.status, 'ignored', 'Materialized then wiped & replaced must settle accurately as ignored');
+  assert.equal(settledB.actualUserReply, '不对，先把端口改成 9090 再说');
+
+  // Case C: Real PreInvocation hook settles an ignored GP right when user sends message (even when invocationNum > 1)
+  const convHook = '00000000-0000-4000-8000-000000000005';
+  savePrediction(convHook, { stepIndex: 7, status: 'ready', suggestion: '好的继续部署吧' });
+  const tHook = Date.now();
+  const hookOut = execFileSync(PRE_INVOCATION_HOOK, [], {
+    input: JSON.stringify({
+      conversationId: convHook,
+      invocationNum: 8,
+      lastUserInput: '先别部署，加一个条数配置项',
+    }),
+    encoding: 'utf-8',
+    timeout: 3000,
+  });
+  const hookElapsed = Date.now() - tHook;
+  assert.deepEqual(JSON.parse(hookOut.trim()), {});
+  assert.ok(hookElapsed < 800, `PreInvocation hook took too long (${hookElapsed}ms)`);
+
+  // Wait briefly (~180ms) for detached background settlement to flush
+  await new Promise((r) => setTimeout(r, 220));
+  const afterHook = getPrediction(convHook);
+  assert.equal(afterHook.status, 'ignored', 'PreInvocation hook must settle prediction at send time');
+  assert.equal(afterHook.settledAtSend, true);
+  assert.equal(afterHook.actualUserReply, '先别部署，加一个条数配置项');
+
+  console.log(`  PASS: Stop (${elapsed}ms) & PreInvocation (${hookElapsed}ms) immediate send-time settlement verified`);
 }
 
 async function testMcpServerAndPanel() {
@@ -223,6 +317,7 @@ async function testMcpServerAndPanel() {
     const html = readRes.result.contents[0].text;
     assert.equal(readRes.result.contents[0].mimeType, 'text/html;profile=mcp-app');
     assert.ok(html.includes('Ghost Prompt') && html.includes('我的说话风格画像'));
+    assert.ok(html.includes('出词克制策略') && html.includes('当前目标上下文轮数（最近 X 条）'));
     assert.equal(html.includes('\u00b7'), false, 'Panel HTML must not contain middle dot U+00B7');
 
     const statusRes = await rpc(4, 'tools/call', { name: 'gp_status', arguments: {} });
@@ -281,6 +376,8 @@ async function testBridgeScriptsCompileAndKeySimulation() {
       prepend() {},
       insertBefore() {},
       remove() {},
+      addEventListener() {},
+      removeEventListener() {},
       getClientRects: () => [{ width: 400, height: 60 }],
       getBoundingClientRect: () => ({ top: 10, left: 10, right: 390, bottom: 50, width: 380, height: 40 }),
       closest: () => null,
@@ -517,11 +614,21 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   console.log('  PASS: Tab, ArrowRight, Enter (Mode A & Mode B), and Chinese IME guard all verified');
 }
 
-await testPortability();
-await testStandaloneAndCoexistenceAsar();
-await testStyleProfilerAndLivePrediction();
-await testStopHookSpeed();
-await testMcpServerAndPanel();
-await testBridgeScriptsCompileAndKeySimulation();
+const statsBackup = existsSync(STATS_PATH) ? readFileSync(STATS_PATH, 'utf-8') : null;
+try {
+  await testPortability();
+  await testStandaloneAndCoexistenceAsar();
+  await testStyleProfilerAndLivePrediction();
+  await testStopAndSendTimeHooks();
+  await testMcpServerAndPanel();
+  await testBridgeScriptsCompileAndKeySimulation();
+} finally {
+  if (statsBackup !== null) {
+    writeFileSync(STATS_PATH, statsBackup, { mode: 0o600 });
+  }
+  for (const suffix of ['1', '2', '3', '4', '5']) {
+    rmSync(join(PREDICTIONS_DIR, `00000000-0000-4000-8000-00000000000${suffix}.json`), { force: true });
+  }
+}
 
 console.log('\nALL 6 END-TO-END VERIFICATION SUITES PASSED!');

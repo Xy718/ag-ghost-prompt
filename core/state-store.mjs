@@ -1,6 +1,6 @@
 /**
- * AG Ghost Prompt - Canonical State, Feedback & Settings Store
- * Shared across Stop Hook, Sidecar, MCP Server, and Electron Main Shell Bridge.
+ * AG Ghost Prompt - Canonical State, Send-Time Feedback Settlement & Settings Store
+ * Shared across PreInvocation/Stop Hooks, Sidecar, MCP Server, and Electron Shell Bridge.
  */
 import {
   chmodSync,
@@ -36,6 +36,8 @@ export const HEARTBEAT_PATH = join(DATA_DIR, 'latest-event.json');
 export const DEFAULT_SETTINGS = {
   enabled: true,
   delayMs: 400,
+  contextHistoryCount: 10, // Number of recent user turns fed into predictor (default 10, range 1..30)
+  triggerPolicy: 'smart', // 'smart' (selective high-confidence) | 'strict' (only explicit questions/next-actions) | 'always' (100% turns)
   enterBehavior: 'materialize', // 'materialize' (Tab / -> / Enter insert draft) | 'send' (Enter inserts & sends)
   enableRightArrow: true,
   enableEnter: true,
@@ -52,6 +54,7 @@ export const DEFAULT_SETTINGS = {
 
 export const DEFAULT_STATS = {
   generatedCount: 0,
+  skippedCount: 0,
   acceptedCount: 0,
   ignoredCount: 0,
   feedbackSeq: 0,
@@ -119,6 +122,21 @@ export function isHostPluginEnabled() {
   }
 }
 
+function normalizeSettingsShape(merged) {
+  merged.delayMs = Math.max(0, Math.min(10000, Number(merged.delayMs ?? 400) || 0));
+  const rawHist = Number(merged.contextHistoryCount ?? 10);
+  merged.contextHistoryCount = Number.isFinite(rawHist)
+    ? Math.max(1, Math.min(30, Math.round(rawHist)))
+    : 10;
+  if (!['smart', 'strict', 'always'].includes(merged.triggerPolicy)) {
+    merged.triggerPolicy = 'smart';
+  }
+  if (merged.enterBehavior !== 'send') merged.enterBehavior = 'materialize';
+  if (merged.provider !== 'openai_compatible') merged.provider = 'antigravity';
+  delete merged.showKeyHintBadge;
+  return merged;
+}
+
 export function getSettings() {
   const saved = readJsonSafe(SETTINGS_PATH, {});
   const merged = {
@@ -129,25 +147,19 @@ export function getSettings() {
       ...(saved?.customApi && typeof saved.customApi === 'object' ? saved.customApi : {}),
     },
   };
-  merged.delayMs = Math.max(0, Math.min(10000, Number(merged.delayMs ?? 400) || 0));
-  if (merged.enterBehavior !== 'send') merged.enterBehavior = 'materialize';
-  if (merged.provider !== 'openai_compatible') merged.provider = 'antigravity';
-  return merged;
+  return normalizeSettingsShape(merged);
 }
 
 export function updateSettings(patch = {}) {
   const current = getSettings();
-  const next = {
+  const next = normalizeSettingsShape({
     ...current,
     ...patch,
     customApi: {
       ...current.customApi,
       ...(patch?.customApi && typeof patch.customApi === 'object' ? patch.customApi : {}),
     },
-  };
-  next.delayMs = Math.max(0, Math.min(10000, Number(next.delayMs ?? 400) || 0));
-  if (next.enterBehavior !== 'send') next.enterBehavior = 'materialize';
-  if (next.provider !== 'openai_compatible') next.provider = 'antigravity';
+  });
   writeJsonAtomic(SETTINGS_PATH, next, 0o600);
   emitHeartbeat({ type: 'settings-updated', ts: Date.now() });
   return next;
@@ -192,53 +204,101 @@ export function savePrediction(convId, record) {
 }
 
 /**
- * Settles a prediction as either 'accepted' or 'ignored' (any unaccepted suggestion = ignored,
- * regardless of whether the user typed their own text, sent another message, or pressed Esc).
+ * Records that the user pressed Tab / ArrowRight / Enter to materialize the suggestion into the draft box.
+ * Final settlement happens immediately when the message is actually SENT (settlePredictionOnSend),
+ * so if the user deletes the materialized draft and types something completely different, it settles accurately as 'ignored'!
  */
-export function markPredictionFeedback(convId, action, keyName = '', actualUserReply = '') {
+export function markPendingMaterialized(convId, keyName = 'Tab') {
+  const cur = getPrediction(convId);
+  if (!cur || !cur.suggestion || cur.settledAtSend) return cur;
+  return savePrediction(convId, {
+    ...cur,
+    status: 'materialized',
+    materializedKey: keyName || 'Tab',
+    materializedAt: Date.now(),
+  });
+}
+
+function computeBigramSimilarity(a, b) {
+  const s1 = String(a || '').replace(/\s+/g, '');
+  const s2 = String(b || '').replace(/\s+/g, '');
+  if (!s1 || !s2) return 0;
+  if (s1 === s2) return 1;
+  if (s1.includes(s2) || s2.includes(s1)) {
+    const minLen = Math.min(s1.length, s2.length);
+    if (minLen >= 4) return 0.85;
+  }
+  if (s1.length < 2 || s2.length < 2) return s1 === s2 ? 1 : 0;
+  const bg1 = new Set();
+  for (let i = 0; i < s1.length - 1; i++) bg1.add(s1.slice(i, i + 2));
+  let hits = 0;
+  const total2 = s2.length - 1;
+  for (let i = 0; i < total2; i++) {
+    if (bg1.has(s2.slice(i, i + 2))) hits++;
+  }
+  return (2 * hits) / (bg1.size + total2);
+}
+
+function stripRequestTags(raw) {
+  const str = String(raw || '').trim();
+  const m = str.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+  return (m ? m[1] : str).trim();
+}
+
+/**
+ * Settles the current turn's prediction IMMEDIATELY at the moment the user sends their message!
+ * Triggered both by frontend submit capture and PreInvocation hook (invocationNum === 1).
+ */
+export function settlePredictionOnSend(convId, rawSentMessage = '', keyHint = '') {
   const cur = getPrediction(convId);
   if (!cur || !cur.suggestion) return null;
-
-  const isAccept = action === 'accept';
-  const nextStatus = isAccept ? 'accepted' : 'ignored';
-
-  // Avoid double-counting if already settled
-  if (cur.status === 'accepted' || cur.status === 'ignored' || cur.status === 'dismissed') {
-    // Still attach actualUserReply contrast if newly discovered on next turn!
-    if (!isAccept && actualUserReply && !cur.actualUserReply) {
-      const enriched = savePrediction(convId, { ...cur, status: 'ignored', actualUserReply });
-      attachActualReplyToIgnoredSample(cur.suggestion, actualUserReply);
-      return enriched;
-    }
+  if (cur.settledAtSend || cur.status === 'skipped' || cur.status === 'error' || cur.status === 'generating') {
     return cur;
   }
 
+  const sentText = stripRequestTags(rawSentMessage);
+  if (!sentText) return cur;
+
+  const predicted = cur.suggestion.trim();
+  const usedMaterializeKey = keyHint || cur.materializedKey || '';
+  const similarity = computeBigramSimilarity(predicted, sentText);
+
+  // Adopted if:
+  // 1) User materialized via Tab/->/Enter AND kept the core text (similarity >= 0.42), OR
+  // 2) User typed virtually the exact predicted sentence (similarity >= 0.82)
+  const isAccepted =
+    (Boolean(usedMaterializeKey) && similarity >= 0.42) || similarity >= 0.82;
+
+  const finalStatus = isAccepted ? 'accepted' : 'ignored';
+  const actedKey = isAccepted ? (usedMaterializeKey || 'Tab') : null;
+
   const updated = savePrediction(convId, {
     ...cur,
-    status: nextStatus,
-    actedKey: isAccept ? (keyName || 'Tab') : null,
-    actualUserReply: actualUserReply || undefined,
-    actedAt: Date.now(),
+    status: finalStatus,
+    actedKey,
+    actualUserReply: sentText.slice(0, 140),
+    settledAtSend: true,
+    settledAt: Date.now(),
   });
 
   const stats = getStats();
   stats.feedbackSeq = (stats.feedbackSeq || 0) + 1;
 
-  if (isAccept) {
+  if (isAccepted) {
     stats.acceptedCount = (stats.acceptedCount || 0) + 1;
-    if (keyName && stats.acceptedByKey && keyName in stats.acceptedByKey) {
-      stats.acceptedByKey[keyName] = (stats.acceptedByKey[keyName] || 0) + 1;
+    if (actedKey && stats.acceptedByKey && actedKey in stats.acceptedByKey) {
+      stats.acceptedByKey[actedKey] = (stats.acceptedByKey[actedKey] || 0) + 1;
     }
-    const cleanSug = cur.suggestion.trim();
+    const sampleToSave = sentText.length <= 95 ? sentText : predicted;
     stats.acceptedSamples = [
-      cleanSug,
-      ...(stats.acceptedSamples || []).filter((x) => x !== cleanSug),
+      sampleToSave,
+      ...(stats.acceptedSamples || []).filter((x) => x !== sampleToSave),
     ].slice(0, 12);
   } else {
     stats.ignoredCount = (stats.ignoredCount || 0) + 1;
     const item = {
-      predicted: cur.suggestion.trim(),
-      actual: actualUserReply ? actualUserReply.trim().slice(0, 100) : '',
+      predicted,
+      actual: sentText.slice(0, 110),
       ts: Date.now(),
     };
     stats.ignoredSamples = [
@@ -252,24 +312,42 @@ export function markPredictionFeedback(convId, action, keyName = '', actualUserR
       (h) => h.conversationId === cur.conversationId && h.stepIndex === cur.stepIndex
     );
     if (hItem) {
-      hItem.status = nextStatus;
-      hItem.actedKey = isAccept ? (keyName || 'Tab') : null;
+      hItem.status = finalStatus;
+      hItem.actedKey = actedKey;
+      hItem.actualUserReply = isAccepted ? undefined : sentText.slice(0, 80);
     }
   }
+
   writeJsonAtomic(STATS_PATH, stats, 0o600);
   return updated;
 }
 
-function attachActualReplyToIgnoredSample(predictedText, actualText) {
-  try {
-    const stats = getStats();
-    if (!Array.isArray(stats.ignoredSamples)) return;
-    const hit = stats.ignoredSamples.find((x) => x && x.predicted === predictedText.trim());
-    if (hit && !hit.actual) {
-      hit.actual = actualText.trim().slice(0, 100);
-      writeJsonAtomic(STATS_PATH, stats, 0o600);
-    }
-  } catch {}
+/**
+ * Compatibility helper for direct CLI/legacy calls
+ */
+export function markPredictionFeedback(convId, action, keyName = '', actualUserReply = '') {
+  if (action === 'materialize') {
+    return markPendingMaterialized(convId, keyName);
+  }
+  if (action === 'accept') {
+    const cur = getPrediction(convId);
+    return settlePredictionOnSend(convId, actualUserReply || cur?.suggestion || '', keyName || 'Tab');
+  }
+  const cur = getPrediction(convId);
+  if (!cur || !cur.suggestion || cur.settledAtSend) return cur;
+  return settlePredictionOnSend(convId, actualUserReply || '[未采纳]', '');
+}
+
+export function recordSkippedStat(convId, stepIndex, reason = 'low_confidence') {
+  const stats = getStats();
+  stats.skippedCount = (stats.skippedCount || 0) + 1;
+  writeJsonAtomic(STATS_PATH, stats, 0o600);
+  return savePrediction(convId, {
+    stepIndex,
+    status: 'skipped',
+    skipReason: reason,
+    suggestion: '',
+  });
 }
 
 export function recordGeneratedStat(entry) {
@@ -300,6 +378,7 @@ export function getStats() {
     ...DEFAULT_STATS,
     ...(saved && typeof saved === 'object' ? saved : {}),
     ignoredCount,
+    skippedCount: Number(saved?.skippedCount ?? 0),
     acceptedByKey: {
       ...DEFAULT_STATS.acceptedByKey,
       ...(saved?.acceptedByKey && typeof saved.acceptedByKey === 'object' ? saved.acceptedByKey : {}),

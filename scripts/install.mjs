@@ -255,6 +255,7 @@ export function installPluginFiles() {
   chmodSync(join(TARGET_PLUGIN_DIR, 'bin', 'run-node.sh'), 0o755);
   chmodSync(join(TARGET_PLUGIN_DIR, 'core', 'cli.mjs'), 0o755);
   chmodSync(join(TARGET_PLUGIN_DIR, 'hooks', 'on-stop.sh'), 0o755);
+  chmodSync(join(TARGET_PLUGIN_DIR, 'hooks', 'on-pre-invocation.sh'), 0o755);
   chmodSync(join(TARGET_PLUGIN_DIR, 'mcp', 'server.mjs'), 0o755);
   chmodSync(join(TARGET_PLUGIN_DIR, 'shell-bridge'), 0o700);
 

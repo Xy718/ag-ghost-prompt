@@ -242,6 +242,24 @@ function setupBridge() {
         } else if (msg.cmd === 'regenerate' && cid) {
           watchedConvs.add(cid);
           spawnCoreCli(['trigger', '--conversation', cid, '--force', '--skip-delay']);
+        } else if (msg.cmd === 'materialize' && cid) {
+          spawnCoreCli([
+            'materialize',
+            '--conversation',
+            cid,
+            '--key',
+            String(msg.key || 'Tab'),
+          ]);
+        } else if (msg.cmd === 'settle_send' && cid) {
+          spawnCoreCli([
+            'settle-send',
+            '--conversation',
+            cid,
+            '--text',
+            String(msg.text || ''),
+            '--key',
+            String(msg.key || ''),
+          ]);
         } else if (msg.cmd === 'feedback' && cid) {
           spawnCoreCli([
             'feedback',
