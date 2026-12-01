@@ -143,7 +143,6 @@ function setupBridge() {
       enterBehavior: 'materialize',
       enableRightArrow: true,
       enableEnter: true,
-      showKeyHintBadge: true,
       showComposerWand: true,
     });
 

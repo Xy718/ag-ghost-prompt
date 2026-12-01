@@ -14,7 +14,6 @@
       enterBehavior: 'materialize',
       enableRightArrow: true,
       enableEnter: true,
-      showKeyHintBadge: true,
       showComposerWand: true,
     },
     predictions: {},
@@ -255,30 +254,9 @@
           white-space: nowrap;
           color: var(--gp-placeholder-fg, rgba(120, 128, 142, 0.72));
         }
-        .ghost-cap {
-          flex: none;
-          display: inline-flex;
-          align-items: center;
-          height: 17px;
-          padding: 0 5.5px;
-          border-radius: 5px;
-          corner-shape: squircle;
-          font-family: "SF Mono", ui-monospace, Menlo, monospace;
-          font-size: 10px;
-          font-weight: 600;
-          line-height: 1;
-          letter-spacing: 0.01em;
-          color: var(--gp-cap-fg, rgba(110, 118, 134, 0.85));
-          background: var(--gp-cap-bg, rgba(128, 138, 156, 0.12));
-          border: 1px solid var(--gp-cap-border, rgba(128, 138, 156, 0.22));
-        }
-        .ghost-cap[hidden] {
-          display: none;
-        }
       </style>
       <div id="line" class="ghost-line">
         <span id="txt" class="ghost-text"></span>
-        <span id="cap" class="ghost-cap">Tab</span>
       </div>
     `;
 
@@ -481,17 +459,11 @@
     const dark = detectDarkTheme(box);
     if (dark) {
       inst.ghostHost.style.setProperty('--gp-placeholder-fg', 'rgba(226, 232, 240, 0.44)');
-      inst.ghostHost.style.setProperty('--gp-cap-fg', 'rgba(203, 213, 225, 0.72)');
-      inst.ghostHost.style.setProperty('--gp-cap-bg', 'rgba(255, 255, 255, 0.08)');
-      inst.ghostHost.style.setProperty('--gp-cap-border', 'rgba(255, 255, 255, 0.15)');
       inst.wandHost.style.setProperty('--wand-fg', 'rgba(203, 213, 225, 0.62)');
       inst.wandHost.style.setProperty('--wand-hover', 'rgba(255, 255, 255, 0.08)');
       inst.wandHost.style.setProperty('--wand-active', '#60a5fa');
     } else {
       inst.ghostHost.style.setProperty('--gp-placeholder-fg', 'rgba(24, 27, 34, 0.43)');
-      inst.ghostHost.style.setProperty('--gp-cap-fg', 'rgba(71, 85, 105, 0.82)');
-      inst.ghostHost.style.setProperty('--gp-cap-bg', 'rgba(15, 23, 42, 0.05)');
-      inst.ghostHost.style.setProperty('--gp-cap-border', 'rgba(15, 23, 42, 0.13)');
       inst.wandHost.style.setProperty('--wand-fg', 'rgba(71, 85, 105, 0.68)');
       inst.wandHost.style.setProperty('--wand-hover', 'rgba(15, 23, 42, 0.06)');
       inst.wandHost.style.setProperty('--wand-active', '#2563eb');
@@ -577,7 +549,6 @@
 
     const lineEl = inst.ghostShadow.getElementById('line');
     const txtEl = inst.ghostShadow.getElementById('txt');
-    const capEl = inst.ghostShadow.getElementById('cap');
 
     if (canDisplayGhost) {
       inst.activeSuggestion = pred.suggestion;
@@ -585,7 +556,6 @@
       inst.showing = true;
       syncGhostTypography(inst);
       txtEl.textContent = pred.suggestion;
-      capEl.hidden = bridgeState.settings?.showKeyHintBadge === false;
       inst.box.setAttribute('data-ag-gp-showing', 'true');
       lineEl.classList.add('visible');
     } else {

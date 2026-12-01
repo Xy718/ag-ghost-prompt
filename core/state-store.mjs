@@ -39,7 +39,6 @@ export const DEFAULT_SETTINGS = {
   enterBehavior: 'materialize', // 'materialize' (Tab / -> / Enter insert draft) | 'send' (Enter inserts & sends)
   enableRightArrow: true,
   enableEnter: true,
-  showKeyHintBadge: true,
   showComposerWand: true,
   provider: 'antigravity', // 'antigravity' | 'openai_compatible'
   antigravityModel: 'auto',

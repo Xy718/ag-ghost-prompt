@@ -431,21 +431,6 @@ export function buildStudioStyles() {
     display: none;
   }
 
-  .kbd-cap {
-    display: inline-flex;
-    align-items: center;
-    height: 18px;
-    padding: 0 6px;
-    border-radius: 5px;
-    corner-shape: squircle;
-    font-family: var(--gp-mono);
-    font-size: 10.5px;
-    font-weight: 600;
-    background: var(--gp-field);
-    border: 1px solid var(--gp-border-strong);
-    color: var(--gp-muted);
-  }
-
   .mock-footer {
     position: absolute;
     left: 12px;
@@ -680,7 +665,6 @@ export function buildStudioBodyHtml() {
                 <input id="sandbox-input" type="text" class="mock-input" autocomplete="off" placeholder="" />
                 <div id="sandbox-ghost" class="mock-ghost">
                   <span id="sandbox-ghost-text">可以，就按推荐的方案直接开始做吧</span>
-                  <span class="kbd-cap">Tab</span>
                 </div>
                 <div class="mock-footer">
                   <span id="sandbox-status">点击输入框后按 Tab / → / Enter 立即实装，按 Esc 忽略</span>
@@ -716,16 +700,6 @@ export function buildStudioBodyHtml() {
               </div>
               <label class="switch-wrap">
                 <input id="toggle-right-arrow" type="checkbox" checked />
-              </label>
-            </div>
-
-            <div class="form-row">
-              <div>
-                <div class="form-label">展示末尾 Tab 键帽微提示</div>
-                <div class="form-hint">在幽灵建议文字末尾显示精致的 Tab 按键角标</div>
-              </div>
-              <label class="switch-wrap">
-                <input id="toggle-badge" type="checkbox" checked />
               </label>
             </div>
 
@@ -881,7 +855,6 @@ export function buildSharedControllerScript() {
       // Controls sync
       $('toggle-enabled').checked = currentSettings.enabled !== false;
       $('toggle-right-arrow').checked = currentSettings.enableRightArrow !== false;
-      $('toggle-badge').checked = currentSettings.showKeyHintBadge !== false;
       if (document.activeElement !== $('input-style-notes')) {
         $('input-style-notes').value = currentSettings.customStyleNotes || '';
       }
@@ -971,10 +944,6 @@ export function buildSharedControllerScript() {
 
     $('toggle-right-arrow').addEventListener('change', (e) => {
       savePatch({ enableRightArrow: e.target.checked });
-    });
-
-    $('toggle-badge').addEventListener('change', (e) => {
-      savePatch({ showKeyHintBadge: e.target.checked });
     });
 
     document.querySelectorAll('#seg-enter .seg-btn').forEach((btn) => {
