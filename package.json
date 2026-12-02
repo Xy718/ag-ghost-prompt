@@ -2,6 +2,12 @@
   "name": "ag-ghost-prompt",
   "version": "1.0.0",
   "private": true,
+  "license": "MIT",
+  "author": "Xy718",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Xy718/ag-ghost-prompt.git"
+  },
   "type": "module",
   "description": "Codex-style Composer Predictions for Antigravity: generates follow-up message placeholders in your personal speaking style with Tab / RightArrow / Enter materialization.",
   "scripts": {

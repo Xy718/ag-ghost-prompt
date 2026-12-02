@@ -58,7 +58,7 @@ const MAIN_ENTRY_CJS = join(TARGET_PLUGIN_DIR, 'shell-bridge', 'main-entry.cjs')
 
 function walkFiles(dir, out = []) {
   for (const d of readdirSync(dir, { withFileTypes: true })) {
-    if (d.name === 'node_modules' || d.name === '.git' || d.name === 'tests') continue;
+    if (d.name === 'node_modules' || d.name === '.git') continue;
     const full = join(dir, d.name);
     if (d.isDirectory()) walkFiles(full, out);
     else out.push(full);

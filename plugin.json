@@ -4,8 +4,8 @@
   "description": "仿 Codex 输入框跟进建议插件：在每轮对话结束后按你的个人说话风格生成建议 placeholder，支持 Tab、右方向键与 Enter 一键实装。",
   "version": "1.0.0",
   "logo": "assets/logo.svg",
-  "author": "xy718",
-  "repository": "https://github.com/xy718/ag-ghost-prompt",
+  "author": "Xy718",
+  "repository": "https://github.com/Xy718/ag-ghost-prompt",
   "suggestedPrompts": [
     "打开 Ghost Prompt 面板查看提取到的我的说话风格画像与命中统计",
     "刷新我的历史对话说话风格样本并测试生成一条跟进建议",
