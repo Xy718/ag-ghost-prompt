@@ -9,7 +9,10 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { listAvailableFastModels } from '../core/ls-client.mjs';
-import { generatePredictionForConversation } from '../core/predictor.mjs';
+import {
+  DEFAULT_PREDICTOR_SYSTEM_TEMPLATE,
+  generatePredictionForConversation,
+} from '../core/predictor.mjs';
 import {
   getSettings,
   getStats,
@@ -17,6 +20,8 @@ import {
   updateSettings,
 } from '../core/state-store.mjs';
 import {
+  DEFAULT_PROFILER_SYSTEM_TEMPLATE,
+  buildProfilerPrompts,
   buildUserStyleProfile,
   enrichStyleProfileWithAI,
   shouldRefreshAiPersona,
@@ -103,6 +108,12 @@ async function buildStudioSnapshot({ forceProfile = false } = {}) {
     models = await listAvailableFastModels();
   } catch {}
 
+  const { userPrompt: profilerInputPreview } = buildProfilerPrompts({
+    base: profile,
+    stats,
+    customTemplate: settings.customPrompts?.profilerSystem || '',
+  });
+
   return {
     effectiveEnabled: isEffectiveEnabled(),
     settings,
@@ -110,6 +121,11 @@ async function buildStudioSnapshot({ forceProfile = false } = {}) {
     stats,
     bridge,
     models,
+    promptMeta: {
+      defaultPredictorSystem: DEFAULT_PREDICTOR_SYSTEM_TEMPLATE,
+      defaultProfilerSystem: DEFAULT_PROFILER_SYSTEM_TEMPLATE,
+      profilerInputPreview,
+    },
   };
 }
 

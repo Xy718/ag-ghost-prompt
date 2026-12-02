@@ -324,6 +324,48 @@ export function buildUserStyleProfile({ force = false, maxSessions = 30 } = {}) 
   return profile;
 }
 
+export const DEFAULT_PROFILER_SYSTEM_TEMPLATE = [
+  '你是一个用户说话风格与协作习惯画像提炼器。',
+  '请根据该用户近期真实的聊天原句、他实际采纳过的预测建议、以及他未采纳（直接忽略）的建议对比，动态归纳他当前最鲜明的说话方式与协作偏好。',
+  '',
+  '严格只输出合法 JSON 对象（不要 Markdown 代码块，不要任何多余解释，禁止使用间隔号），格式如下：',
+  '{"tags":["标签1","标签2","标签3","标签4","标签5","标签6"],"summary":"一句60字以内的画像指令，供预测模型模仿他的口吻与关注点","avoid":["不要做的事1","不要做的事2"]}',
+  '',
+  '要求：',
+  '1. tags 必须是 5~6 个鲜活、具体、非套话的短标签（每个 4~9 个字），既包含语言习惯（如句末免句号、口语直给、中英混排），也包含从他近期提问和正负反馈里看出的真实行事风格（如先调研再动手、反感无用UI点缀、注重同事开箱即用、改完直接验证等）。',
+  '2. 如果有“未采纳 vs 用户实际输入”对比，重点分析为什么他忽略了原预测，写进 avoid 中避免下次再犯。',
+].join('\n');
+
+export function buildProfilerPrompts({ base, stats, customTemplate = '' }) {
+  const recentUtterances = (base?.examples || [])
+    .slice(0, 12)
+    .map((u, i) => `${i + 1}. ${u}`)
+    .join('\n');
+  const acceptedBlock = (stats?.acceptedSamples || []).slice(0, 8).join(' | ');
+  const ignoredBlock = (stats?.ignoredSamples || [])
+    .slice(0, 8)
+    .map((item) =>
+      typeof item === 'string'
+        ? `未采纳「${item}」`
+        : item.actual
+          ? `未采纳「${item.predicted}」(用户实际输入了：「${item.actual}」)`
+          : `未采纳「${item.predicted}」`
+    )
+    .join('\n');
+
+  const sysPrompt = String(customTemplate || '').trim() || DEFAULT_PROFILER_SYSTEM_TEMPLATE;
+  const userPrompt = [
+    `【量化统计】中位句长 ${base?.traits?.medianLength ?? 20} 字，句末打句号比例 ${Math.round((base?.traits?.endsWithPeriodRatio ?? 0.15) * 100)}%，高频起手词：${(base?.traits?.commonOpeners || []).join('、') || '无'}`,
+    recentUtterances ? `【近期最新真实原句】\n${recentUtterances}` : '',
+    acceptedBlock ? `【用户最近按 Tab/回车 采纳的建议（正样本）】\n${acceptedBlock}` : '',
+    ignoredBlock ? `【用户未采纳直接忽略的建议（负样本）】\n${ignoredBlock}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  return { sysPrompt, userPrompt };
+}
+
 /**
  * Uses ultra-fast Flash Lite to dynamically distill evolving personal habit tags,
  * tone nuances, and preferences from newest utterances + Accepted vs Ignored history.
@@ -350,40 +392,14 @@ export async function enrichStyleProfileWithAI({ force = false } = {}) {
     return base;
   }
 
-  const recentUtterances = (base.examples || []).slice(0, 12).map((u, i) => `${i + 1}. ${u}`).join('\n');
-  const acceptedBlock = (stats.acceptedSamples || []).slice(0, 8).join(' | ');
-  const ignoredBlock = (stats.ignoredSamples || [])
-    .slice(0, 8)
-    .map((item) =>
-      typeof item === 'string'
-        ? `未采纳「${item}」`
-        : item.actual
-          ? `未采纳「${item.predicted}」(用户实际输入了：「${item.actual}」)`
-          : `未采纳「${item.predicted}」`
-    )
-    .join('\n');
-
-  const sysPrompt = [
-    '你是一个用户说话风格与协作习惯画像提炼器。',
-    '请根据该用户近期真实的聊天原句、他实际采纳过的预测建议、以及他未采纳（直接忽略）的建议对比，动态归纳他当前最鲜明的说话方式与协作偏好。',
-    '严格只输出合法 JSON 对象（不要 Markdown 代码块，不要任何多余解释，禁止使用间隔号“·”），格式如下：',
-    '{"tags":["标签1","标签2","标签3","标签4","标签5","标签6"],"summary":"一句60字以内的画像指令，供预测模型模仿他的口吻与关注点","avoid":["不要做的事1","不要做的事2"]}',
-    '要求：',
-    '1. tags 必须是 5~6 个鲜活、具体、非套话的短标签（每个 4~9 个字），既包含语言习惯（如句末免句号、口语直给、中英混排），也包含从他近期提问和正负反馈里看出的真实行事风格（如先调研再动手、反感无用UI点缀、注重同事开箱即用、改完直接验证等）。',
-    '2. 如果有“未采纳 vs 用户实际输入”对比，重点分析为什么他忽略了原预测，写进 avoid 中避免下次再犯。',
-  ].join('\n');
-
-  const userPrompt = [
-    `【量化统计】中位句长 ${base.traits.medianLength} 字，句末打句号比例 ${Math.round(base.traits.endsWithPeriodRatio * 100)}%，高频起手词：${(base.traits.commonOpeners || []).join('、') || '无'}`,
-    `【近期最新真实原句】\n${recentUtterances}`,
-    acceptedBlock ? `【用户最近按 Tab/回车 采纳的建议（正样本）】\n${acceptedBlock}` : '',
-    ignoredBlock ? `【用户未采纳直接忽略的建议（负样本）】\n${ignoredBlock}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  const settings = getSettings();
+  const { sysPrompt, userPrompt } = buildProfilerPrompts({
+    base,
+    stats,
+    customTemplate: settings.customPrompts?.profilerSystem || '',
+  });
 
   try {
-    const settings = getSettings();
     const res = await generateViaLanguageServer({
       systemPrompt: sysPrompt,
       prompt: userPrompt,

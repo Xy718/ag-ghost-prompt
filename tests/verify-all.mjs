@@ -345,8 +345,18 @@ async function testMcpServerAndPanel() {
     assert.equal(readRes.result.contents[0].mimeType, 'text/html;profile=mcp-app');
     assert.ok(html.includes('Ghost Prompt') && html.includes('我的说话风格画像'));
     assert.ok(html.includes('出词克制策略') && html.includes('当前目标上下文轮数（最近 X 条）'));
+    assert.ok(
+      html.includes('提示词引擎') &&
+      html.includes('1. 跟进建议生成提示词') &&
+      html.includes('2. 风格画像蒸馏提示词')
+    );
     assert.equal(html.includes('允许右方向键'), false, 'Right-arrow toggle option must be removed');
     assert.equal(html.includes('\u00b7'), false, 'Panel HTML must not contain middle dot U+00B7');
+
+    const studioSnapRes = await rpc(5, 'tools/call', { name: 'gp_open_studio', arguments: {} });
+    const snapMeta = studioSnapRes.result.structuredContent?.promptMeta;
+    assert.ok(snapMeta?.defaultPredictorSystem?.includes('{{style_directive}}'), 'Predictor default template missing');
+    assert.ok(snapMeta?.defaultProfilerSystem?.includes('"tags"'), 'Profiler default template missing');
 
     const statusRes = await rpc(4, 'tools/call', { name: 'gp_status', arguments: {} });
     const statusJson = JSON.parse(statusRes.result.content[0].text);

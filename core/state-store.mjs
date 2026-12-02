@@ -31,6 +31,7 @@ export const STYLE_PROFILE_PATH = join(DATA_DIR, 'style-profile.json');
 export const STATS_PATH = join(DATA_DIR, 'stats.json');
 export const LS_ENDPOINT_PATH = join(DATA_DIR, 'ls-endpoint.json');
 export const LS_VERIFIED_ENDPOINT_PATH = join(DATA_DIR, 'ls-verified-endpoint.json');
+export const MODELS_CACHE_PATH = join(DATA_DIR, 'models-cache.json');
 export const HEARTBEAT_PATH = join(DATA_DIR, 'latest-event.json');
 
 export const DEFAULT_SETTINGS = {
@@ -48,6 +49,10 @@ export const DEFAULT_SETTINGS = {
     model: 'gpt-4.1-mini',
   },
   customStyleNotes: '',
+  customPrompts: {
+    predictorSystem: '',
+    profilerSystem: '',
+  },
 };
 
 export const DEFAULT_STATS = {
@@ -131,6 +136,11 @@ function normalizeSettingsShape(merged) {
   }
   if (merged.enterBehavior !== 'send') merged.enterBehavior = 'materialize';
   if (merged.provider !== 'openai_compatible') merged.provider = 'antigravity';
+  const cp = merged.customPrompts && typeof merged.customPrompts === 'object' ? merged.customPrompts : {};
+  merged.customPrompts = {
+    predictorSystem: String(cp.predictorSystem || '').replace(/\u00b7/g, '，'),
+    profilerSystem: String(cp.profilerSystem || '').replace(/\u00b7/g, '，'),
+  };
   delete merged.showKeyHintBadge;
   delete merged.enableRightArrow;
   delete merged.showComposerWand;
@@ -146,6 +156,10 @@ export function getSettings() {
       ...DEFAULT_SETTINGS.customApi,
       ...(saved?.customApi && typeof saved.customApi === 'object' ? saved.customApi : {}),
     },
+    customPrompts: {
+      ...DEFAULT_SETTINGS.customPrompts,
+      ...(saved?.customPrompts && typeof saved.customPrompts === 'object' ? saved.customPrompts : {}),
+    },
   };
   return normalizeSettingsShape(merged);
 }
@@ -158,6 +172,10 @@ export function updateSettings(patch = {}) {
     customApi: {
       ...current.customApi,
       ...(patch?.customApi && typeof patch.customApi === 'object' ? patch.customApi : {}),
+    },
+    customPrompts: {
+      ...current.customPrompts,
+      ...(patch?.customPrompts && typeof patch.customPrompts === 'object' ? patch.customPrompts : {}),
     },
   });
   writeJsonAtomic(SETTINGS_PATH, next, 0o600);

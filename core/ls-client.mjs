@@ -9,6 +9,7 @@ import https from 'node:https';
 import {
   LS_ENDPOINT_PATH,
   LS_VERIFIED_ENDPOINT_PATH,
+  MODELS_CACHE_PATH,
   readJsonSafe,
   writeJsonAtomic,
 } from './state-store.mjs';
@@ -240,7 +241,10 @@ function scoreModelForFastPrediction(item) {
 
 export async function listAvailableFastModels() {
   const ep = await resolveLsEndpoint();
-  if (!ep) return [];
+  if (!ep) {
+    const diskCached = readJsonSafe(MODELS_CACHE_PATH, null);
+    return Array.isArray(diskCached?.models) ? diskCached.models : [];
+  }
   const epKey = `${ep.port}:${ep.csrf}`;
   if (cachedModels.key === epKey && Date.now() - cachedModels.fetchedAt < 5 * 60 * 1000 && cachedModels.models.length > 0) {
     return cachedModels.models;
@@ -284,8 +288,14 @@ export async function listAvailableFastModels() {
     (a, b) => scoreModelForFastPrediction(a) - scoreModelForFastPrediction(b)
   );
 
-  cachedModels = { key: epKey, fetchedAt: Date.now(), models };
-  return models;
+  if (models.length > 0) {
+    cachedModels = { key: epKey, fetchedAt: Date.now(), models };
+    writeJsonAtomic(MODELS_CACHE_PATH, { updatedAt: Date.now(), models }, 0o600);
+    return models;
+  }
+
+  const diskCached = readJsonSafe(MODELS_CACHE_PATH, null);
+  return Array.isArray(diskCached?.models) ? diskCached.models : [];
 }
 
 export async function generateViaLanguageServer({ systemPrompt, prompt, preferredModel = 'auto' }) {

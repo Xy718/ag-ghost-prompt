@@ -6,7 +6,10 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { SidecarApp } from 'sidecar_sdk';
 import { listAvailableFastModels } from '../../core/ls-client.mjs';
-import { generatePredictionForConversation } from '../../core/predictor.mjs';
+import {
+  DEFAULT_PREDICTOR_SYSTEM_TEMPLATE,
+  generatePredictionForConversation,
+} from '../../core/predictor.mjs';
 import {
   getSettings,
   getStats,
@@ -14,6 +17,8 @@ import {
   updateSettings,
 } from '../../core/state-store.mjs';
 import {
+  DEFAULT_PROFILER_SYSTEM_TEMPLATE,
+  buildProfilerPrompts,
   buildUserStyleProfile,
   enrichStyleProfileWithAI,
   shouldRefreshAiPersona,
@@ -51,6 +56,11 @@ async function getSnapshot({ forceProfile = false } = {}) {
   try {
     models = await listAvailableFastModels();
   } catch {}
+  const { userPrompt: profilerInputPreview } = buildProfilerPrompts({
+    base: profile,
+    stats,
+    customTemplate: settings.customPrompts?.profilerSystem || '',
+  });
   return {
     effectiveEnabled: isEffectiveEnabled(),
     settings,
@@ -58,6 +68,11 @@ async function getSnapshot({ forceProfile = false } = {}) {
     stats,
     bridge,
     models,
+    promptMeta: {
+      defaultPredictorSystem: DEFAULT_PREDICTOR_SYSTEM_TEMPLATE,
+      defaultProfilerSystem: DEFAULT_PROFILER_SYSTEM_TEMPLATE,
+      profilerInputPreview,
+    },
   };
 }
 
