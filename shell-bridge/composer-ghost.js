@@ -230,7 +230,7 @@
     const ghostHost = document.createElement('div');
     ghostHost.className = 'ag-gp-ghost-host';
     ghostHost.setAttribute('data-ag-localization-skip', 'true');
-    ghostHost.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:5;overflow:hidden;';
+    ghostHost.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:5;overflow:visible;';
     const ghostShadow = ghostHost.attachShadow({ mode: 'open' });
     ghostShadow.innerHTML = `
       <style>
@@ -244,27 +244,37 @@
           left: 8px;
           right: 8px;
           top: 8px;
-          display: block;
-          overflow: hidden;
-          text-overflow: ellipsis;
+          display: flex;
+          align-items: center;
+          min-width: 0;
+          overflow: visible;
           white-space: nowrap;
           pointer-events: none;
           opacity: 0;
         }
         .ghost-line.mode-suggestion {
           opacity: 1;
-          transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+          transition: opacity 150ms var(--ease-cubic-out, cubic-bezier(0.23, 1, 0.32, 1));
         }
         .ghost-line.mode-inline {
           opacity: 1;
           transition: none;
         }
         .ghost-text {
+          display: block;
+          min-width: 0;
+          max-width: 100%;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
           pointer-events: none;
           color: var(--gp-placeholder-fg, rgba(120, 128, 142, 0.72));
         }
         .ph-wrap {
-          display: inline;
+          display: inline-flex;
+          align-items: center;
+          min-width: 0;
+          max-width: 100%;
           pointer-events: none;
           color: var(--gp-native-ph-fg, var(--gp-placeholder-fg, rgba(120, 128, 142, 0.72)));
         }
@@ -272,59 +282,78 @@
           display: none !important;
         }
         .base-ph {
+          flex: 0 1 auto;
+          min-width: 0;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
           pointer-events: none;
           color: inherit;
         }
         .inline-wand {
           appearance: none;
           border: 0;
+          outline: none;
           background: transparent;
-          font: inherit;
+          box-shadow: none;
+          font-family: inherit;
+          font-size: inherit;
+          font-weight: inherit;
           letter-spacing: inherit;
-          line-height: inherit;
+          line-height: 1.2;
           color: inherit;
-          display: inline;
-          padding: 1px 5px;
-          margin: -1px -3px;
-          border-radius: 5px;
-          corner-shape: squircle;
+          display: inline-flex;
+          align-items: center;
+          gap: 3.5px;
+          flex: 0 0 auto;
+          height: 22px;
+          padding: 0 7.5px 0 6.5px;
+          margin: -1px 0 -1px -3.5px;
+          border-radius: var(--nux-radius-pill, 9999px);
           pointer-events: auto;
           cursor: pointer;
-          transition: color 130ms ease, background-color 130ms ease;
+          transition:
+            color 140ms var(--ease-cubic-out, cubic-bezier(0.23, 1, 0.32, 1)),
+            background-color 140ms var(--ease-cubic-out, cubic-bezier(0.23, 1, 0.32, 1)),
+            box-shadow 140ms var(--ease-cubic-out, cubic-bezier(0.23, 1, 0.32, 1));
         }
         .star-ico {
-          display: inline-block;
-          width: 0.96em;
-          height: 0.96em;
-          vertical-align: -0.13em;
-          margin-right: 3px;
-          transition: transform 160ms ease, color 130ms ease;
+          display: block;
+          flex: 0 0 auto;
+          width: 0.92em;
+          height: 0.92em;
+          opacity: 0.86;
+          transition: opacity 140ms var(--ease-cubic-out, cubic-bezier(0.23, 1, 0.32, 1));
         }
         .inline-wand:hover {
-          color: var(--gp-wand-hover-fg, rgba(226, 232, 240, 0.92));
-          background: var(--gp-wand-hover-bg, rgba(96, 165, 250, 0.12));
+          color: var(--gp-wand-hover-fg, rgba(24, 27, 34, 0.72));
+          background: var(--gp-wand-hover-bg, rgba(10, 10, 12, 0.052));
+          box-shadow: var(--gp-wand-hover-rim, inset 0 0 0 0.5px rgba(10, 10, 12, 0.065));
         }
         .inline-wand:hover .star-ico {
-          color: var(--gp-wand-accent, #60a5fa);
-          transform: scale(1.1);
+          opacity: 1;
+        }
+        .inline-wand:active {
+          background: var(--gp-wand-active-bg, rgba(10, 10, 12, 0.085));
         }
         .inline-wand[data-generating="true"] {
-          color: var(--gp-wand-accent, #60a5fa);
+          color: var(--gp-wand-gen-fg, rgba(24, 27, 34, 0.62));
+          background: var(--gp-wand-gen-bg, rgba(10, 10, 12, 0.038));
+          box-shadow: var(--gp-wand-hover-rim, inset 0 0 0 0.5px rgba(10, 10, 12, 0.055));
           pointer-events: none;
           cursor: default;
         }
         .inline-wand[data-generating="true"] .star-ico {
-          color: var(--gp-wand-accent, #60a5fa);
-          animation: gpTwinkle 1s ease-in-out infinite;
+          animation: gpBreathe 1.15s ease-in-out infinite;
         }
-        @keyframes gpTwinkle {
-          0%, 100% { opacity: 1; transform: scale(1); }
-          50% { opacity: 0.42; transform: scale(0.86); }
+        @keyframes gpBreathe {
+          0%, 100% { opacity: 0.92; }
+          50% { opacity: 0.32; }
         }
       </style>
       <div id="line" class="ghost-line">
         <span id="txt" class="ghost-text"></span>
-        <span id="ph-wrap" class="ph-wrap" hidden><span id="base-ph" class="base-ph"></span><button id="inline-wand" type="button" class="inline-wand" title="按你的说话风格生成下一句跟进建议"><svg class="star-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.8 4.4L18.2 9.2l-4.4 1.8L12 15.4l-1.8-4.4L5.8 9.2l4.4-1.8L12 3z"/><path d="M19 15l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1z"/></svg><span id="wand-label">生成建议</span></button></span>
+        <span id="ph-wrap" class="ph-wrap" hidden><span id="base-ph" class="base-ph"></span><button id="inline-wand" type="button" class="inline-wand" title="按你的说话风格生成下一句跟进建议"><svg class="star-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></svg><span id="wand-label">生成建议</span></button></span>
       </div>
     `;
 
@@ -541,14 +570,16 @@
     lineEl.style.letterSpacing = cs.letterSpacing;
 
     if (nativePh && parentRect && refRect.width > 0) {
-      lineEl.style.top = `${Math.max(0, Math.round(refRect.top - parentRect.top))}px`;
-      lineEl.style.left = `${Math.max(0, Math.round(refRect.left - parentRect.left))}px`;
-      lineEl.style.right = `${Math.max(6, Math.round(parentRect.right - refRect.right))}px`;
+      lineEl.style.top = `${Math.max(0, +(refRect.top - parentRect.top).toFixed(2))}px`;
+      lineEl.style.left = `${Math.max(0, +(refRect.left - parentRect.left).toFixed(2))}px`;
+      lineEl.style.right = `${Math.max(6, +(parentRect.right - refRect.right).toFixed(2))}px`;
+      lineEl.style.minHeight = `${Math.max(18, +(refRect.height).toFixed(2))}px`;
     } else {
       const ecs = getComputedStyle(editorEl);
       lineEl.style.top = ecs.paddingTop || '8px';
       lineEl.style.left = ecs.paddingLeft || '8px';
       lineEl.style.right = ecs.paddingRight || '8px';
+      lineEl.style.minHeight = cs.lineHeight || '22px';
     }
 
     const dark = detectDarkTheme(box);
@@ -582,13 +613,49 @@
     inst.ghostHost.style.setProperty('--gp-placeholder-fg', resolvedPhFg);
     inst.ghostHost.style.setProperty('--gp-native-ph-fg', resolvedPhFg);
     if (dark) {
-      inst.ghostHost.style.setProperty('--gp-wand-hover-fg', 'rgba(241, 245, 249, 0.94)');
-      inst.ghostHost.style.setProperty('--gp-wand-hover-bg', 'rgba(96, 165, 250, 0.14)');
-      inst.ghostHost.style.setProperty('--gp-wand-accent', '#60a5fa');
+      inst.ghostHost.style.setProperty(
+        '--gp-wand-hover-fg',
+        'color-mix(in srgb, var(--foreground, #e5e7eb) 80%, transparent)'
+      );
+      inst.ghostHost.style.setProperty(
+        '--gp-wand-hover-bg',
+        'color-mix(in srgb, var(--foreground, #ffffff) 7.5%, transparent)'
+      );
+      inst.ghostHost.style.setProperty('--gp-wand-hover-rim', 'inset 0 0 0 0.5px rgba(255, 255, 255, 0.085)');
+      inst.ghostHost.style.setProperty(
+        '--gp-wand-active-bg',
+        'color-mix(in srgb, var(--foreground, #ffffff) 11.5%, transparent)'
+      );
+      inst.ghostHost.style.setProperty(
+        '--gp-wand-gen-fg',
+        'color-mix(in srgb, var(--foreground, #e5e7eb) 66%, transparent)'
+      );
+      inst.ghostHost.style.setProperty(
+        '--gp-wand-gen-bg',
+        'color-mix(in srgb, var(--foreground, #ffffff) 5%, transparent)'
+      );
     } else {
-      inst.ghostHost.style.setProperty('--gp-wand-hover-fg', 'rgba(15, 23, 42, 0.92)');
-      inst.ghostHost.style.setProperty('--gp-wand-hover-bg', 'rgba(37, 99, 235, 0.10)');
-      inst.ghostHost.style.setProperty('--gp-wand-accent', '#2563eb');
+      inst.ghostHost.style.setProperty(
+        '--gp-wand-hover-fg',
+        'color-mix(in srgb, var(--foreground, #18181b) 72%, transparent)'
+      );
+      inst.ghostHost.style.setProperty(
+        '--gp-wand-hover-bg',
+        'color-mix(in srgb, var(--foreground, #0a0a0c) 5.5%, transparent)'
+      );
+      inst.ghostHost.style.setProperty('--gp-wand-hover-rim', 'inset 0 0 0 0.5px rgba(10, 10, 12, 0.065)');
+      inst.ghostHost.style.setProperty(
+        '--gp-wand-active-bg',
+        'color-mix(in srgb, var(--foreground, #0a0a0c) 8.8%, transparent)'
+      );
+      inst.ghostHost.style.setProperty(
+        '--gp-wand-gen-fg',
+        'color-mix(in srgb, var(--foreground, #18181b) 62%, transparent)'
+      );
+      inst.ghostHost.style.setProperty(
+        '--gp-wand-gen-bg',
+        'color-mix(in srgb, var(--foreground, #0a0a0c) 3.8%, transparent)'
+      );
     }
   }
 
