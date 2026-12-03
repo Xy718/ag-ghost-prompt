@@ -45,11 +45,11 @@ function recordBridgeHealth() {
 }
 
 async function getSnapshot({ forceProfile = false } = {}) {
-  const settings = getSettings();
   let profile = buildUserStyleProfile({ force: forceProfile });
   if (forceProfile || shouldRefreshAiPersona(profile)) {
     profile = await enrichStyleProfileWithAI({ force: forceProfile });
   }
+  const settings = getSettings();
   const stats = getStats();
   const bridge = recordBridgeHealth();
   let models = [];
@@ -59,6 +59,7 @@ async function getSnapshot({ forceProfile = false } = {}) {
   const { userPrompt: profilerInputPreview } = buildProfilerPrompts({
     base: profile,
     stats,
+    settings,
     customTemplate: settings.customPrompts?.profilerSystem || '',
   });
   return {

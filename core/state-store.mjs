@@ -34,6 +34,72 @@ export const LS_VERIFIED_ENDPOINT_PATH = join(DATA_DIR, 'ls-verified-endpoint.js
 export const MODELS_CACHE_PATH = join(DATA_DIR, 'models-cache.json');
 export const HEARTBEAT_PATH = join(DATA_DIR, 'latest-event.json');
 
+export const BUILTIN_DISLIKE_RULES = [
+  {
+    id: 'builtin-pred-1',
+    category: 'predictor',
+    text: '未确认前严禁假定手动操作已完成（如不要替我瞎猜“我扫好了”、“我登录好了”、“我配好了”）',
+    source: 'builtin',
+    reason: '防虚构状态',
+    enabled: true,
+  },
+  {
+    id: 'builtin-pred-2',
+    category: 'predictor',
+    text: '遇到多道开放式决策题或涉及具体账号与业务参数时，不要擅自替我拍板填答案',
+    source: 'builtin',
+    reason: '防越权拍板',
+    enabled: true,
+  },
+  {
+    id: 'builtin-pred-3',
+    category: 'predictor',
+    text: '当指标异常、报错原因未明或结果存疑时，禁止盲目催促提交代码或发版上线',
+    source: 'builtin',
+    reason: '防盲目乐观',
+    enabled: true,
+  },
+  {
+    id: 'builtin-pred-4',
+    category: 'predictor',
+    text: '纯解释问答已闭环或只能凑出“好的明白了、继续优化”等空洞套话时保持静默不出词',
+    source: 'builtin',
+    reason: '防无意义噪音',
+    enabled: true,
+  },
+  {
+    id: 'builtin-agent-1',
+    category: 'agent',
+    text: '反感框套框、堆砌胶囊等像临时搭出来的粗糙 UI，涉及界面改动时要求克制原生质感',
+    source: 'builtin',
+    reason: '界面审美红线',
+    enabled: true,
+  },
+  {
+    id: 'builtin-agent-2',
+    category: 'agent',
+    text: '反感只针对单点写死硬编码打补丁，涉及修复或重构时优先要求做成通用机制',
+    source: 'builtin',
+    reason: '工程质量红线',
+    enabled: true,
+  },
+  {
+    id: 'builtin-agent-3',
+    category: 'agent',
+    text: '反感只给纸面方案不验证，代码改动后优先要求完成构建、测试与热重载闭环',
+    source: 'builtin',
+    reason: '交付验收红线',
+    enabled: true,
+  },
+];
+
+export function normalizeDislikeKey(text) {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/[\s，,。.！!？?；;：:“”"'「」『』（）()【】\[\]\-_/\\]/g, '')
+    .slice(0, 64);
+}
+
 export const DEFAULT_SETTINGS = {
   enabled: true,
   delayMs: 400,
@@ -48,6 +114,9 @@ export const DEFAULT_SETTINGS = {
     apiKey: '',
     model: 'gpt-4.1-mini',
   },
+  dislikeRulesInitialized: false,
+  dislikeRules: [],
+  dismissedRuleKeys: [],
   customStyleNotes: '',
   customPrompts: {
     predictorSystem: '',
@@ -141,10 +210,106 @@ function normalizeSettingsShape(merged) {
     predictorSystem: String(cp.predictorSystem || '').replace(/\u00b7/g, '，'),
     profilerSystem: String(cp.profilerSystem || '').replace(/\u00b7/g, '，'),
   };
+  merged.customStyleNotes = String(merged.customStyleNotes || '').replace(/\u00b7/g, '，');
+
+  const rawDismissed = Array.isArray(merged.dismissedRuleKeys) ? merged.dismissedRuleKeys : [];
+  merged.dismissedRuleKeys = Array.from(
+    new Set(rawDismissed.map((k) => String(k || '').trim()).filter(Boolean))
+  ).slice(0, 150);
+
+  if (!merged.dislikeRulesInitialized && (!Array.isArray(merged.dislikeRules) || merged.dislikeRules.length === 0)) {
+    const dismissedSet = new Set(merged.dismissedRuleKeys);
+    merged.dislikeRules = BUILTIN_DISLIKE_RULES.filter(
+      (r) => !dismissedSet.has(r.id) && !dismissedSet.has(normalizeDislikeKey(r.text))
+    ).map((r) => ({ ...r }));
+    merged.dislikeRulesInitialized = true;
+  } else {
+    const rawRules = Array.isArray(merged.dislikeRules) ? merged.dislikeRules : [];
+    const seenIds = new Set();
+    const cleaned = [];
+    for (let i = 0; i < rawRules.length; i++) {
+      const r = rawRules[i];
+      if (!r || typeof r !== 'object') continue;
+      const text = String(r.text || '').replace(/\u00b7/g, '，').trim().slice(0, 160);
+      if (text.length < 2) continue;
+      let id = String(r.id || '').trim() || `rule-${i}-${normalizeDislikeKey(text).slice(0, 14)}`;
+      if (seenIds.has(id)) id = `${id}-${i}`;
+      seenIds.add(id);
+      cleaned.push({
+        id,
+        category: r.category === 'agent' ? 'agent' : 'predictor',
+        text,
+        source: ['builtin', 'ai', 'manual'].includes(r.source) ? r.source : 'manual',
+        reason: String(r.reason || '').replace(/\u00b7/g, '，').trim().slice(0, 48),
+        enabled: r.enabled !== false,
+      });
+    }
+    merged.dislikeRules = cleaned;
+    merged.dislikeRulesInitialized = true;
+  }
+
   delete merged.showKeyHintBadge;
   delete merged.enableRightArrow;
   delete merged.showComposerWand;
   return merged;
+}
+
+export function mergeAiDislikeCandidates({ predictorDislikes = [], agentDislikes = [] } = {}) {
+  const current = getSettings();
+  const rules = Array.isArray(current.dislikeRules) ? [...current.dislikeRules] : [];
+  const dismissedSet = new Set(current.dismissedRuleKeys || []);
+  let added = 0;
+
+  function tryAppend(rawItem, category) {
+    const text = String(typeof rawItem === 'string' ? rawItem : rawItem?.text || '')
+      .replace(/\u00b7/g, '，')
+      .trim()
+      .slice(0, 140);
+    if (text.length < 6) return;
+    const normKey = normalizeDislikeKey(text);
+    if (!normKey || dismissedSet.has(normKey)) return;
+
+    // Skip if similar to any dismissed key or any existing rule in the same category
+    for (const dk of dismissedSet) {
+      if (dk.length >= 6 && computeBigramSimilarity(dk, normKey) >= 0.62) return;
+    }
+    for (const ex of rules) {
+      const exKey = normalizeDislikeKey(ex.text);
+      if (exKey === normKey || computeBigramSimilarity(ex.text, text) >= 0.56) {
+        return;
+      }
+    }
+
+    const aiCountInCat = rules.filter((r) => r.category === category && r.source === 'ai').length;
+    if (aiCountInCat >= 8) return;
+
+    const reason = String(typeof rawItem === 'object' ? rawItem?.reason || '' : '')
+      .replace(/\u00b7/g, '，')
+      .trim()
+      .slice(0, 42);
+
+    rules.push({
+      id: `ai-${category}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      category,
+      text,
+      source: 'ai',
+      reason: reason || '从历史记录自动提炼',
+      enabled: true,
+    });
+    added++;
+  }
+
+  for (const p of Array.isArray(predictorDislikes) ? predictorDislikes : []) {
+    tryAppend(p, 'predictor');
+  }
+  for (const a of Array.isArray(agentDislikes) ? agentDislikes : []) {
+    tryAppend(a, 'agent');
+  }
+
+  if (added > 0) {
+    return updateSettings({ dislikeRules: rules, dislikeRulesInitialized: true });
+  }
+  return current;
 }
 
 export function getSettings() {

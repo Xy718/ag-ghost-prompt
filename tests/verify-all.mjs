@@ -25,19 +25,25 @@ import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import {
+  buildPredictionPrompts,
   generatePredictionForConversation,
   readRecentTurnContext,
   sanitizeSuggestedPlaceholder,
 } from '../core/predictor.mjs';
 import { resolveLsEndpoint } from '../core/ls-client.mjs';
 import {
+  BUILTIN_DISLIKE_RULES,
   PREDICTIONS_DIR,
+  SETTINGS_PATH,
   STATS_PATH,
   getPrediction,
   getSettings,
   markPendingMaterialized,
+  mergeAiDislikeCandidates,
+  normalizeDislikeKey,
   savePrediction,
   settlePredictionOnSend,
+  updateSettings,
 } from '../core/state-store.mjs';
 import { buildUserStyleProfile } from '../core/style-profiler.mjs';
 import {
@@ -145,7 +151,7 @@ async function testStandaloneAndCoexistenceAsar() {
 }
 
 async function testStyleProfilerAndLivePrediction() {
-  console.log('[3/6] Testing personal speaking-style profiler, env-less HTTPS discovery & live prediction...');
+  console.log('[3/6] Testing disliked-behavior profiler, anti-resurrection rules & live prediction...');
   const savedAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
   const savedCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
   try {
@@ -159,7 +165,52 @@ async function testStyleProfilerAndLivePrediction() {
   }
 
   const profile = buildUserStyleProfile({ force: true });
-  assert.ok(Array.isArray(profile.traits.styleTags) && profile.traits.styleTags.length > 0, 'Style tags missing');
+  assert.equal(profile.version, 2, 'Profiler must output v2 disliked-behavior schema');
+  assert.ok(Array.isArray(profile.correctionSamples), 'Correction samples array missing');
+  assert.equal(profile.traits, undefined, 'Legacy speaking-style punctuation/length traits must be removed');
+
+  // Verify two-layer dislike rules, deduplication & anti-resurrection when deleted
+  const curSettings = getSettings();
+  assert.ok(Array.isArray(curSettings.dislikeRules) && curSettings.dislikeRules.length >= BUILTIN_DISLIKE_RULES.length);
+
+  const testRuleText = '测试专用：严禁在未执行数据库备份前直接跑线上迁移脚本';
+  const merged1 = mergeAiDislikeCandidates({
+    agentDislikes: [{ text: testRuleText, reason: '单元测试' }],
+  });
+  assert.ok(merged1.dislikeRules.some((r) => r.text === testRuleText && r.category === 'agent'));
+
+  // Simulate user deleting that rule -> must NEVER come back when AI re-distills!
+  updateSettings({
+    dislikeRules: merged1.dislikeRules.filter((r) => r.text !== testRuleText),
+    dismissedRuleKeys: [...(merged1.dismissedRuleKeys || []), normalizeDislikeKey(testRuleText)],
+  });
+  const merged2 = mergeAiDislikeCandidates({
+    agentDislikes: [{ text: testRuleText, reason: '单元测试重扫' }],
+  });
+  assert.equal(
+    merged2.dislikeRules.some((r) => r.text === testRuleText),
+    false,
+    'Deleted rule must NOT be resurrected by subsequent AI scans'
+  );
+
+  // Verify two-layer prompt injection & disabled toggle filtering
+  const promptBuilt = buildPredictionPrompts({
+    turnContext: {
+      turnCountIncluded: 1,
+      conversationArc: [{ user: '把设置页重做一下', assistant: '我准备改成双栏结构，现在开始吗？', isLast: true }],
+      asksChoiceOrConfirm: true,
+    },
+    dislikeRules: [
+      { id: 'r1', category: 'predictor', text: '禁止替我假定已完成扫码', enabled: true },
+      { id: 'r2', category: 'agent', text: '禁止做成粗糙框套框临时感 UI', enabled: true },
+      { id: 'r3', category: 'agent', text: '已暂停规则不应出现在提示词中', enabled: false },
+    ],
+    stats: {},
+    triggerPolicy: 'smart',
+  });
+  assert.ok(promptBuilt.systemPrompt.includes('禁止替我假定已完成扫码'));
+  assert.ok(promptBuilt.systemPrompt.includes('禁止做成粗糙框套框临时感 UI'));
+  assert.equal(promptBuilt.systemPrompt.includes('已暂停规则不应出现在提示词中'), false);
 
   const res = await generatePredictionForConversation({
     conversationId: '00000000-0000-4000-8000-000000000001',
@@ -343,23 +394,34 @@ async function testMcpServerAndPanel() {
     const readRes = await rpc(3, 'resources/read', { uri: 'ui://ag-ghost-prompt/panel.html' });
     const html = readRes.result.contents[0].text;
     assert.equal(readRes.result.contents[0].mimeType, 'text/html;profile=mcp-app');
-    assert.ok(html.includes('Ghost Prompt') && html.includes('我的说话风格画像'));
+    assert.ok(html.includes('Ghost Prompt') && html.includes('反感行为与避坑清单'));
+    assert.ok(
+      html.includes('一、不喜欢的建议时机与方式（防蠢建议）') &&
+      html.includes('二、不喜欢的 AI 执行毛病（写提示词时按需设防）')
+    );
     assert.ok(html.includes('出词克制策略') && html.includes('当前目标上下文轮数（最近 X 条）'));
     assert.ok(
       html.includes('提示词引擎') &&
       html.includes('1. 跟进建议生成提示词') &&
-      html.includes('2. 风格画像蒸馏提示词')
+      html.includes('2. 反感行为提炼提示词')
     );
+    assert.equal(html.includes('免句号习惯'), false, 'Speaking-style period ratio UI must be removed');
+    assert.equal(html.includes('典型句长'), false, 'Speaking-style median length UI must be removed');
     assert.equal(html.includes('允许右方向键'), false, 'Right-arrow toggle option must be removed');
     assert.equal(html.includes('\u00b7'), false, 'Panel HTML must not contain middle dot U+00B7');
 
     const studioSnapRes = await rpc(5, 'tools/call', { name: 'gp_open_studio', arguments: {} });
     const snapMeta = studioSnapRes.result.structuredContent?.promptMeta;
     assert.ok(
-      snapMeta?.defaultPredictorSystem?.includes('{{个人风格画像}}'),
-      'Predictor default template missing'
+      snapMeta?.defaultPredictorSystem?.includes('{{预测器禁区清单}}') &&
+      snapMeta?.defaultPredictorSystem?.includes('{{AI执行避坑清单}}'),
+      'Predictor two-layer dislike template missing'
     );
-    assert.ok(snapMeta?.defaultProfilerSystem?.includes('"tags"'), 'Profiler default template missing');
+    assert.ok(
+      snapMeta?.defaultProfilerSystem?.includes('"predictorDislikes"') &&
+      snapMeta?.defaultProfilerSystem?.includes('"agentDislikes"'),
+      'Profiler two-layer dislike template missing'
+    );
 
     const statusRes = await rpc(4, 'tools/call', { name: 'gp_status', arguments: {} });
     const statusJson = JSON.parse(statusRes.result.content[0].text);
@@ -697,6 +759,7 @@ async function testBridgeScriptsCompileAndKeySimulation() {
 }
 
 const statsBackup = existsSync(STATS_PATH) ? readFileSync(STATS_PATH, 'utf-8') : null;
+const settingsBackup = existsSync(SETTINGS_PATH) ? readFileSync(SETTINGS_PATH, 'utf-8') : null;
 try {
   await testPortability();
   await testStandaloneAndCoexistenceAsar();
@@ -707,6 +770,9 @@ try {
 } finally {
   if (statsBackup !== null) {
     writeFileSync(STATS_PATH, statsBackup, { mode: 0o600 });
+  }
+  if (settingsBackup !== null) {
+    writeFileSync(SETTINGS_PATH, settingsBackup, { mode: 0o600 });
   }
   for (const suffix of ['1', '2', '3', '4', '5', '6']) {
     rmSync(join(PREDICTIONS_DIR, `00000000-0000-4000-8000-00000000000${suffix}.json`), { force: true });

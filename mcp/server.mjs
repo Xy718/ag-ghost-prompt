@@ -96,11 +96,11 @@ export function inspectBridgeHealth() {
 }
 
 async function buildStudioSnapshot({ forceProfile = false } = {}) {
-  const settings = getSettings();
   let profile = buildUserStyleProfile({ force: forceProfile });
   if (forceProfile || shouldRefreshAiPersona(profile)) {
     profile = await enrichStyleProfileWithAI({ force: forceProfile });
   }
+  const settings = getSettings();
   const stats = getStats();
   const bridge = inspectBridgeHealth();
   let models = [];
@@ -111,6 +111,7 @@ async function buildStudioSnapshot({ forceProfile = false } = {}) {
   const { userPrompt: profilerInputPreview } = buildProfilerPrompts({
     base: profile,
     stats,
+    settings,
     customTemplate: settings.customPrompts?.profilerSystem || '',
   });
 
@@ -147,7 +148,7 @@ const TOOLS = [
   {
     name: 'gp_open_studio',
     title: 'Ghost Prompt',
-    description: '打开 Ghost Prompt 可视化配置工作台，查看提取到的个人说话风格画像、体验按键实装沙盒或调整快捷键与模型通道。',
+    description: '打开 Ghost Prompt 可视化配置工作台，管理反感行为与避坑清单、编辑系统提示词、体验按键实装沙盒或调整模型通道。',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -157,7 +158,7 @@ const TOOLS = [
   {
     name: 'gp_status',
     title: 'Check Ghost Prompt Status',
-    description: '查看 Ghost Prompt 插件启用状态、壳层桥接健康度、个人说话风格特征摘要与历史实装统计。',
+    description: '查看 Ghost Prompt 插件启用状态、壳层桥接健康度、反感行为规则统计与历史实装数据。',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -165,8 +166,8 @@ const TOOLS = [
   },
   {
     name: 'gp_refresh_style',
-    title: 'Refresh Personal Speaking Style Profile',
-    description: '重新扫描本地历史会话日志，刷新用户的个人说话风格画像与真实语感样本。',
+    title: 'Refresh Disliked Behaviors & Guardrails',
+    description: '重新扫描本地历史会话纠偏原句与未采纳记录，提炼并补充用户不喜欢的行为与避坑规则。',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -175,7 +176,7 @@ const TOOLS = [
   {
     name: 'gp_predict_now',
     title: 'Generate Follow-up Placeholder Suggestion',
-    description: '立即为指定会话（或测试语境）按用户个人说话方式生成一条下一步建议 placeholder。',
+    description: '立即为指定会话（或测试语境）结合反感行为避坑清单生成一条下一步建议 placeholder。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -248,14 +249,15 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'gp_status') {
     const snap = await buildStudioSnapshot();
+    const rules = snap.settings.dislikeRules || [];
     const summary = {
       effectiveEnabled: snap.effectiveEnabled,
       bridge: snap.bridge,
-      styleSummary: {
+      dislikeSummary: {
         scannedSessions: snap.profile.scannedSessions,
-        sampleCount: snap.profile.sampleCount,
-        styleTags: snap.profile.traits.styleTags,
-        commonOpeners: snap.profile.traits.commonOpeners,
+        correctionCount: snap.profile.correctionCount,
+        activePredictorRules: rules.filter((r) => r.enabled !== false && r.category !== 'agent').length,
+        activeAgentRules: rules.filter((r) => r.enabled !== false && r.category === 'agent').length,
       },
       settings: {
         triggerPolicy: snap.settings.triggerPolicy,
@@ -280,11 +282,12 @@ async function handleToolCall(name, args = {}) {
 
   if (name === 'gp_refresh_style' || name === 'gp_app_refresh_profile') {
     const snap = await buildStudioSnapshot({ forceProfile: true });
+    const activeCount = (snap.settings.dislikeRules || []).filter((r) => r.enabled !== false).length;
     return {
       content: [
         {
           type: 'text',
-          text: `已重新提炼个人说话风格画像：共扫描 ${snap.profile.scannedSessions} 个会话，提取 ${snap.profile.sampleCount} 条有效语料，特征标签：${(snap.profile.traits.styleTags || []).join('、')}。`,
+          text: `已重新扫描 ${snap.profile.scannedSessions} 个会话中的纠偏与未采纳记录，当前共启用 ${activeCount} 条反感行为与避坑规则。`,
         },
       ],
       structuredContent: snap,

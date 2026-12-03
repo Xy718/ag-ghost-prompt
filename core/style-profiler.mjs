@@ -1,52 +1,54 @@
 /**
- * AG Ghost Prompt - Self-Evolving User Speaking Style & Preference Profiler
- * Combines:
- * 1. Offline statistical analysis of ~/.gemini/antigravity/brain/<session-id>/.system_generated/logs/transcript.jsonl
- * 2. AI dynamic distillation (Gemini 3.5 Flash Lite) of evolving personal habits, tone, and
- *    positive/negative feedback (Accepted suggestions vs Unaccepted/Ignored suggestions + what the user actually said).
+ * AG Ghost Prompt - Disliked Behavior & Correction Signal Miner (v2.0)
+ * Replaces shallow speaking-style mimicry (sentence length, punctuation ratios, catchphrases)
+ * with concrete extraction of behaviors and situations the user dislikes:
+ * 1. Scans local ~/.gemini/antigravity/brain/<session-id>/.system_generated/logs/transcript.jsonl
+ *    specifically for user corrections, pushbacks, red lines, and explicit dissatisfaction turns.
+ * 2. Contrasts ignored predictions vs what the user actually sent (stats.ignoredSamples).
+ * 3. Distills two actionable categories into settings.dislikeRules (without overwriting manual edits or resurrected deleted items):
+ *    - predictorDislikes: situations/ways Ghost Prompt itself must NOT suggest
+ *    - agentDislikes: AI execution flaws to proactively guard against when crafting follow-up prompts
  */
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { userInfo } from 'node:os';
 import { join } from 'node:path';
-import { generateViaLanguageServer } from './ls-client.mjs';
+import {
+  generateViaLanguageServer,
+  generateViaOpenAiCompatible,
+} from './ls-client.mjs';
 import {
   BRAIN_DIR,
   getSettings,
   getStats,
+  mergeAiDislikeCandidates,
   readJsonSafe,
   STYLE_PROFILE_PATH,
   tryAcquireTurnLock,
   writeJsonAtomic,
 } from './state-store.mjs';
 
-const BASE_STYLE_TTL_MS = 8 * 60 * 1000;
-const AI_DISTILL_TTL_MS = 15 * 60 * 1000;
+const BASE_SIGNAL_TTL_MS = 8 * 60 * 1000;
+const AI_DISTILL_TTL_MS = 20 * 60 * 1000;
 
 const SECRET_REDACT_PATTERNS = [
   /\bsk-[A-Za-z0-9_-]{16,}\b/g,
   /\bAIza[0-9A-Za-z_-]{25,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
   /\bBearer\s+[A-Za-z0-9._-]{16,}\b/gi,
+  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g,
 ];
 
-const CANDIDATE_OPENERS = [
-  '请你先',
-  '请你帮我',
-  '请你',
-  '你帮我',
-  '帮我',
-  '你试试',
-  '你看看',
-  '看看',
-  '顺便',
-  '一并',
-  '是不是',
-  '能不能',
-  '可以，',
-  '直接',
-  '先不要',
-  '继续',
-];
+// Matches turns where the user corrects AI mistakes, states dislikes, sets red lines, or pushes back
+const CORRECTION_SIGNAL_RE =
+  /(?:不要|别再?|禁止|严禁|不希望|不喜欢|反感|讨厌|不对|错了|有问题|好丑|太丑|太乱|临时搭|框套框|为什么(?:不|要|还|都|会|不能)|怎么(?:又|还|这么)|[?？]{2,}|不是让你|不是买的|先别|删掉重建|必须|务必|推之前|检查隐私|抢鼠标|硬编码|写死|重新给我|不行)/;
+
+export function redactSecrets(text) {
+  let out = String(text || '');
+  for (const re of SECRET_REDACT_PATTERNS) {
+    out = out.replace(re, '[已脱敏]');
+  }
+  out = out.replace(/\/Users\/[^\s，,。'"`)]+/g, '/path/to/project');
+  return out;
+}
 
 export function extractUserRequestText(rawContent) {
   if (typeof rawContent !== 'string' || !rawContent) return '';
@@ -55,29 +57,19 @@ export function extractUserRequestText(rawContent) {
   return redactSecrets(body);
 }
 
-export function redactSecrets(text) {
-  let out = String(text || '');
-  for (const re of SECRET_REDACT_PATTERNS) {
-    out = out.replace(re, '[REDACTED]');
-  }
-  return out;
-}
-
-function isCleanConversationalUtterance(text) {
+function isUsableCorrectionTurn(text) {
   if (!text) return false;
-  if (text.length < 4 || text.length > 180) return false;
+  if (text.length < 5 || text.length > 220) return false;
   if (text.includes('```') || text.includes('\n\n\n')) return false;
-  const lineCount = text.split('\n').length;
-  if (lineCount > 4) return false;
-  if (/^(https?:\/\/\S+|\/[A-Za-z0-9_-]+)$/.test(text)) return false;
+  if (text.split('\n').length > 5) return false;
   if (/^\s*[\[{]/.test(text) || /Traceback \(most recent|Error:\s+at\s+/i.test(text)) return false;
-  return true;
+  return CORRECTION_SIGNAL_RE.test(text);
 }
 
-function readTranscriptUserMessages(transcriptFile, maxBytes = 2 * 1024 * 1024) {
+function extractSessionCorrections(transcriptFile, maxBytes = 2 * 1024 * 1024) {
   try {
     const st = statSync(transcriptFile);
-    if (st.size <= 0) return [];
+    if (st.size <= 0) return { validSession: false, items: [] };
     let raw = '';
     if (st.size <= maxBytes) {
       raw = readFileSync(transcriptFile, 'utf-8');
@@ -88,43 +80,66 @@ function readTranscriptUserMessages(transcriptFile, maxBytes = 2 * 1024 * 1024) 
       if (firstNl !== -1) raw = raw.slice(firstNl + 1);
     }
 
-    const utterances = [];
-    let isSubagentLikely = false;
+    const items = [];
+    let lastAssistantBrief = '';
+    let userMsgSeen = 0;
     const lines = raw.split('\n');
+
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i].trim();
-      if (!line || !line.includes('"USER_INPUT"')) continue;
+      if (!line) continue;
+      if (!line.includes('"USER_INPUT"') && !line.includes('"PLANNER_RESPONSE"')) continue;
       try {
         const obj = JSON.parse(line);
-        if (obj.type !== 'USER_INPUT') continue;
-        if (obj.source && obj.source !== 'USER_EXPLICIT') continue;
-        const msg = extractUserRequestText(obj.content || '');
-        if (!msg) continue;
-        if (i === 0 && msg.length > 450) {
-          isSubagentLikely = true;
-          break;
+        if (obj.type === 'PLANNER_RESPONSE') {
+          const resp = String(obj.response || obj.content || '').trim();
+          if (resp) {
+            const firstLine =
+              resp
+                .split(/\r?\n/)
+                .map((l) => l.replace(/^#+\s*/, '').trim())
+                .find((l) => l.length >= 4) || '';
+            lastAssistantBrief = redactSecrets(firstLine).slice(0, 80);
+          }
+        } else if (obj.type === 'USER_INPUT') {
+          if (obj.source && obj.source !== 'USER_EXPLICIT') continue;
+          const msg = extractUserRequestText(obj.content || '');
+          if (!msg) continue;
+          userMsgSeen++;
+          // Skip subagent delegated system prompts
+          if (userMsgSeen === 1 && msg.length > 450) {
+            return { validSession: false, items: [] };
+          }
+          if (isUsableCorrectionTurn(msg)) {
+            items.push({
+              text: msg.replace(/\s*\n+\s*/g, '，').replace(/\u00b7/g, '，').trim(),
+              prevBrief: lastAssistantBrief,
+            });
+          }
         }
-        utterances.push({
-          text: msg.replace(/\s*\n+\s*/g, '，').trim(),
-          rawText: msg,
-          createdAt: obj.created_at || '',
-        });
       } catch {}
     }
-    return isSubagentLikely ? [] : utterances;
+
+    return { validSession: userMsgSeen > 0, items: items.reverse() };
   } catch {
-    return [];
+    return { validSession: false, items: [] };
   }
 }
 
 export function buildUserStyleProfile({ force = false, maxSessions = 30 } = {}) {
   const prevCached = readJsonSafe(STYLE_PROFILE_PATH, null);
-  if (!force && prevCached && prevCached.updatedAt && Date.now() - prevCached.updatedAt < BASE_STYLE_TTL_MS) {
+  if (
+    !force &&
+    prevCached &&
+    prevCached.version === 2 &&
+    prevCached.updatedAt &&
+    Date.now() - prevCached.updatedAt < BASE_SIGNAL_TTL_MS
+  ) {
     return prevCached;
   }
 
-  const allUtterances = [];
   let scannedSessions = 0;
+  const rawCorrections = [];
 
   if (existsSync(BRAIN_DIR)) {
     try {
@@ -144,180 +159,33 @@ export function buildUserStyleProfile({ force = false, maxSessions = 30 } = {}) 
         .slice(0, maxSessions);
 
       for (const s of sessionDirs) {
-        const msgs = readTranscriptUserMessages(s.path);
-        if (msgs.length > 0) {
-          scannedSessions++;
-          // Reverse within session so the VERY latest utterances come first!
-          for (const m of msgs.reverse()) {
-            allUtterances.push({ ...m, sessionId: s.id });
-          }
+        const { validSession, items } = extractSessionCorrections(s.path);
+        if (validSession) scannedSessions++;
+        for (const it of items) {
+          rawCorrections.push(it);
         }
       }
     } catch {}
   }
 
-  const cleanList = [];
-  const seenTexts = new Set();
-  let shortReplyCount = 0;
-
-  for (const item of allUtterances) {
-    const raw = item.rawText.trim();
-    if (raw.length >= 1 && raw.length <= 6) {
-      shortReplyCount++;
-    }
-    if (!isCleanConversationalUtterance(raw)) continue;
-    const normalized = item.text;
-    if (seenTexts.has(normalized)) continue;
-    seenTexts.add(normalized);
-    cleanList.push(normalized);
+  const seen = new Set();
+  const correctionSamples = [];
+  for (const item of rawCorrections) {
+    const key = item.text.toLowerCase().replace(/\s+/g, '');
+    if (seen.has(key)) continue;
+    seen.add(key);
+    correctionSamples.push(item);
+    if (correctionSamples.length >= 18) break;
   }
-
-  if (cleanList.length === 0) {
-    const fallbackProfile = {
-      updatedAt: Date.now(),
-      scannedSessions,
-      sampleCount: 0,
-      aiDistilledAt: prevCached?.aiDistilledAt || 0,
-      aiFeedbackSeq: prevCached?.aiFeedbackSeq || 0,
-      traits: {
-        avgLength: 22,
-        medianLength: 20,
-        endsWithPeriodRatio: 0.1,
-        questionRatio: 0.25,
-        englishTermRatio: 0.5,
-        shortConfirmRatio: 0.2,
-        commonOpeners: ['帮我', '请你', '看看'],
-        englishTechSamples: ['session', 'bug', 'tab'],
-        styleTags: prevCached?.traits?.styleTags || ['自然口语直给', '句末免句号', '行动推进导向'],
-        promptDirective:
-          prevCached?.traits?.promptDirective ||
-          '用自然直接的中文开发者口语表达，单句为主（12~32字），句末不要加句号“。”，保留英文技术词原貌。',
-        avoidPatterns: prevCached?.traits?.avoidPatterns || [],
-      },
-      examples: [
-        '帮我跑一下测试看看效果',
-        '可以，就按推荐的方案直接做吧',
-        '顺便检查一下有没有遗漏的边界情况',
-      ],
-    };
-    writeJsonAtomic(STYLE_PROFILE_PATH, fallbackProfile, 0o600);
-    return fallbackProfile;
-  }
-
-  const lengths = cleanList.map((s) => s.length).sort((a, b) => a - b);
-  const avgLength = Math.round(lengths.reduce((a, b) => a + b, 0) / lengths.length);
-  const medianLength = lengths[Math.floor(lengths.length / 2)];
-
-  let endsWithPeriod = 0;
-  let hasQuestion = 0;
-  let hasEnglishTerm = 0;
-  let usesCommaChain = 0;
-  const openerCounts = new Map();
-  const techWords = new Map();
-  const curUser = (() => {
-    try {
-      return userInfo().username.toLowerCase();
-    } catch {
-      return '';
-    }
-  })();
-
-  for (const s of cleanList) {
-    if (/[。.]$/.test(s) && !/\.\.$|。。$/.test(s)) endsWithPeriod++;
-    if (/[?？]|吗|怎么|能不能|是不是|为什么/.test(s)) hasQuestion++;
-    if (/[，,]/.test(s)) usesCommaChain++;
-    const engMatches = s.match(/\b[a-zA-Z][a-zA-Z0-9_-]{1,18}\b/g);
-    if (engMatches && engMatches.length > 0) {
-      hasEnglishTerm++;
-      for (const w of engMatches) {
-        const lw = w.toLowerCase();
-        if (['users', 'workspace', 'http', 'https', 'github', 'com', 'downloads', 'desktop', curUser].includes(lw)) {
-          continue;
-        }
-        techWords.set(w, (techWords.get(w) || 0) + 1);
-      }
-    }
-    for (const op of CANDIDATE_OPENERS) {
-      if (s.includes(op)) {
-        openerCounts.set(op.replace(/，$/, ''), (openerCounts.get(op.replace(/，$/, '')) || 0) + 1);
-      }
-    }
-  }
-
-  const total = cleanList.length;
-  const endsWithPeriodRatio = Number((endsWithPeriod / total).toFixed(2));
-  const questionRatio = Number((hasQuestion / total).toFixed(2));
-  const englishTermRatio = Number((hasEnglishTerm / total).toFixed(2));
-  const commaChainRatio = Number((usesCommaChain / total).toFixed(2));
-  const shortConfirmRatio = Number((shortReplyCount / Math.max(1, allUtterances.length)).toFixed(2));
-
-  const commonOpeners = Array.from(openerCounts.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 6)
-    .map(([k]) => k);
-
-  const englishTechSamples = Array.from(techWords.entries())
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 6)
-    .map(([k]) => k);
-
-  const statTags = [];
-  if (endsWithPeriodRatio < 0.3) statTags.push('句末免句号口语');
-  else statTags.push('完整句式标点');
-  if (commaChainRatio >= 0.45) statTags.push('逗号连句推进');
-  if (englishTermRatio >= 0.35) statTags.push('中英术语原样混排');
-  if (medianLength <= 28) statTags.push('短促直接不绕弯');
-  else statTags.push('上下文交代具体');
-  if (commonOpeners.length > 0) statTags.push(`常用「${commonOpeners.slice(0, 2).join(' / ')}」`);
-
-  const sanitizedPool = cleanList
-    .map((s) => s.replace(/\/Users\/[^\s，,。]+/g, '/path/to/project'))
-    .filter((s) => s.length >= 6 && s.length <= 85);
-
-  const examples = sanitizedPool.slice(0, 12);
-
-  const statDirectiveParts = [
-    `典型句长约 ${Math.max(10, Math.min(36, medianLength))} 字（控制在 8~42 字以内，绝不长篇大论）`,
-    endsWithPeriodRatio < 0.35 ? '句末习惯不加句号“。”（除非是反问句用“？”）' : '标点自然简洁',
-    commaChainRatio >= 0.4 ? '习惯用中文逗号“，”把意图和补充要求自然连成一句大白话' : '单句直奔主题',
-    englishTermRatio >= 0.3
-      ? `遇到技术概念保留英文原词（如 ${englishTechSamples.slice(0, 4).join(', ') || 'session, tab, bug'}），不要生硬翻译`
-      : '使用自然中文表达',
-    commonOpeners.length > 0
-      ? `自然贴合用户常用起手语感（如：${commonOpeners.slice(0, 4).join('、')}），根据当前语境灵活变化`
-      : '第一人称直接对 AI 下达下一步指令，禁止客服腔',
-  ];
-
-  const preservedDynamicTags = Array.isArray(prevCached?.traits?.dynamicTags) ? prevCached.traits.dynamicTags : [];
-  const mergedTags = preservedDynamicTags.length >= 3 ? preservedDynamicTags : statTags;
-  const baseDirective = statDirectiveParts.join('；') + '。';
-  const aiSummary = prevCached?.traits?.aiSummary || '';
 
   const profile = {
+    version: 2,
     updatedAt: Date.now(),
     scannedSessions,
-    sampleCount: cleanList.length,
-    aiDistilledAt: prevCached?.aiDistilledAt || 0,
-    aiFeedbackSeq: prevCached?.aiFeedbackSeq || 0,
-    traits: {
-      avgLength,
-      medianLength,
-      endsWithPeriodRatio,
-      questionRatio,
-      englishTermRatio,
-      commaChainRatio,
-      shortConfirmRatio,
-      commonOpeners,
-      englishTechSamples,
-      statTags,
-      dynamicTags: preservedDynamicTags,
-      styleTags: mergedTags,
-      aiSummary,
-      statDirective: baseDirective,
-      promptDirective: aiSummary ? `${baseDirective} ${aiSummary}` : baseDirective,
-      avoidPatterns: Array.isArray(prevCached?.traits?.avoidPatterns) ? prevCached.traits.avoidPatterns : [],
-    },
-    examples,
+    correctionCount: correctionSamples.length,
+    aiDistilledAt: prevCached?.version === 2 ? prevCached.aiDistilledAt || 0 : 0,
+    aiFeedbackSeq: prevCached?.version === 2 ? prevCached.aiFeedbackSeq || 0 : 0,
+    correctionSamples,
   };
 
   writeJsonAtomic(STYLE_PROFILE_PATH, profile, 0o600);
@@ -325,40 +193,50 @@ export function buildUserStyleProfile({ force = false, maxSessions = 30 } = {}) 
 }
 
 export const DEFAULT_PROFILER_SYSTEM_TEMPLATE = [
-  '你是一个用户说话风格与协作习惯画像提炼器。',
-  '请根据该用户近期真实的聊天原句、他实际采纳过的预测建议、以及他未采纳（直接忽略）的建议对比，动态归纳他当前最鲜明的说话方式与协作偏好。',
+  '你是「用户反感行为与避坑规则」提炼器。',
+  '请根据用户在本地历史对话中的真实纠偏原句，以及「未采纳预测 vs 用户实际发送」的反差记录，提炼出他明确不喜欢的行为与情况（严禁统计或模仿标点、字数、口头禅等表面说话方式）。',
   '',
-  '严格只输出合法 JSON 对象（不要 Markdown 代码块，不要任何多余解释，禁止使用间隔号），格式如下：',
-  '{"tags":["标签1","标签2","标签3","标签4","标签5","标签6"],"summary":"一句60字以内的画像指令，供预测模型模仿他的口吻与关注点","avoid":["不要做的事1","不要做的事2"]}',
+  '请将提炼结果分为两类，严格只输出合法 JSON 对象（不要 Markdown 代码块，不要任何多余解释，禁止使用间隔号）：',
+  '{"predictorDislikes":[{"text":"预测器出词禁区规则","reason":"简短依据"}],"agentDislikes":[{"text":"AI执行反感点与设防要求","reason":"简短依据"}]}',
   '',
-  '要求：',
-  '1. tags 必须是 5~6 个鲜活、具体、非套话的短标签（每个 4~9 个字），既包含语言习惯（如句末免句号、口语直给、中英混排），也包含从他近期提问和正负反馈里看出的真实行事风格（如先调研再动手、反感无用UI点缀、注重同事开箱即用、改完直接验证等）。',
-  '2. 如果有“未采纳 vs 用户实际输入”对比，重点分析为什么他忽略了原预测，写进 avoid 中避免下次再犯。',
+  '提炼准则：',
+  '1. predictorDislikes（防蠢建议，最多 3 条）：归纳用户在什么情况下讨厌预测器乱出词或瞎猜（如：未确认前替用户假定已扫码或登录完成、多道开放决策题擅自替用户拍板、数据异常时盲目催发版等）。',
+  '2. agentDislikes（防 AI 踩坑，最多 4 条）：归纳用户对 AI 干活方式最反感的毛病与红线，写成可在后续提示词里按需带上的设防要求（如：反感框套框粗糙临时感 UI、反感写死单点硬编码而非通用方案、反感覆盖旧 Release 而非删掉重建、反感操作手机或桌面软件时抢夺物理鼠标等）。',
+  '3. 每条 text 控制在 14~48 字，直指具体行为与场景，拒绝“注意细节”、“提高质量”等空话；严禁包含私人邮箱、具体域名或路径等隐私词，将其泛化为通用规则；reason 控制在 6~16 字。',
+  '4. 仔细对照输入中的「当前已有规则」，只补充尚未覆盖的新反感点；若已有规则已覆盖完整，对应数组可返回空数组 []。',
 ].join('\n');
 
-export function buildProfilerPrompts({ base, stats, customTemplate = '' }) {
-  const recentUtterances = (base?.examples || [])
-    .slice(0, 12)
-    .map((u, i) => `${i + 1}. ${u}`)
+export function buildProfilerPrompts({ base, stats, settings = null, customTemplate = '' }) {
+  const activeSettings = settings || getSettings();
+  const existingRules = (activeSettings?.dislikeRules || [])
+    .map((r, i) => `${i + 1}. [${r.category === 'agent' ? '防AI踩坑' : '防蠢建议'}] ${r.text}`)
     .join('\n');
-  const acceptedBlock = (stats?.acceptedSamples || []).slice(0, 8).join(' | ');
+
   const ignoredBlock = (stats?.ignoredSamples || [])
-    .slice(0, 8)
+    .slice(0, 10)
     .map((item) =>
       typeof item === 'string'
-        ? `未采纳「${item}」`
+        ? `- 未采纳预测：「${redactSecrets(item)}」`
         : item.actual
-          ? `未采纳「${item.predicted}」(用户实际输入了：「${item.actual}」)`
-          : `未采纳「${item.predicted}」`
+          ? `- 未采纳预测：「${redactSecrets(item.predicted)}」 -> 用户实际发送：「${redactSecrets(item.actual)}」`
+          : `- 未采纳预测：「${redactSecrets(item.predicted)}」`
+    )
+    .join('\n');
+
+  const correctionBlock = (base?.correctionSamples || [])
+    .slice(0, 14)
+    .map((c, i) =>
+      c.prevBrief
+        ? `${i + 1}. (前文背景：${c.prevBrief}) 用户纠偏：「${c.text}」`
+        : `${i + 1}. 用户纠偏：「${c.text}」`
     )
     .join('\n');
 
   const sysPrompt = String(customTemplate || '').trim() || DEFAULT_PROFILER_SYSTEM_TEMPLATE;
   const userPrompt = [
-    `【量化统计】中位句长 ${base?.traits?.medianLength ?? 20} 字，句末打句号比例 ${Math.round((base?.traits?.endsWithPeriodRatio ?? 0.15) * 100)}%，高频起手词：${(base?.traits?.commonOpeners || []).join('、') || '无'}`,
-    recentUtterances ? `【近期最新真实原句】\n${recentUtterances}` : '',
-    acceptedBlock ? `【用户最近按 Tab/回车 采纳的建议（正样本）】\n${acceptedBlock}` : '',
-    ignoredBlock ? `【用户未采纳直接忽略的建议（负样本）】\n${ignoredBlock}` : '',
+    existingRules ? `【当前已有规则（请勿重复提炼）】\n${existingRules}` : '',
+    ignoredBlock ? `【用户未采纳预测 vs 实际发送对比】\n${ignoredBlock}` : '',
+    correctionBlock ? `【用户近期真实纠偏与不满原句】\n${correctionBlock}` : '',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -366,29 +244,21 @@ export function buildProfilerPrompts({ base, stats, customTemplate = '' }) {
   return { sysPrompt, userPrompt };
 }
 
-/**
- * Uses ultra-fast Flash Lite to dynamically distill evolving personal habit tags,
- * tone nuances, and preferences from newest utterances + Accepted vs Ignored history.
- */
 export async function enrichStyleProfileWithAI({ force = false } = {}) {
   const base = buildUserStyleProfile({ force });
-  if (!base || base.sampleCount === 0) return base;
-
   const stats = getStats();
+  const hasSignals = (base?.correctionSamples?.length || 0) > 0 || (stats?.ignoredSamples?.length || 0) > 0;
+  if (!hasSignals) return base;
+
   const curFeedbackSeq = stats.feedbackSeq || 0;
   const ageMs = Date.now() - (base.aiDistilledAt || 0);
   const feedbackDelta = curFeedbackSeq - (base.aiFeedbackSeq || 0);
 
-  if (
-    !force &&
-    base.traits?.dynamicTags?.length >= 4 &&
-    ageMs < AI_DISTILL_TTL_MS &&
-    feedbackDelta < 4
-  ) {
+  if (!force && base.aiDistilledAt > 0 && ageMs < AI_DISTILL_TTL_MS && feedbackDelta < 5) {
     return base;
   }
 
-  if (!force && !tryAcquireTurnLock('style-ai-distill-lock', 0, 20000)) {
+  if (!force && !tryAcquireTurnLock('dislike-ai-distill-lock', 0, 20000)) {
     return base;
   }
 
@@ -396,15 +266,25 @@ export async function enrichStyleProfileWithAI({ force = false } = {}) {
   const { sysPrompt, userPrompt } = buildProfilerPrompts({
     base,
     stats,
+    settings,
     customTemplate: settings.customPrompts?.profilerSystem || '',
   });
 
   try {
-    const res = await generateViaLanguageServer({
-      systemPrompt: sysPrompt,
-      prompt: userPrompt,
-      preferredModel: settings.antigravityModel || 'auto',
-    });
+    const res =
+      settings.provider === 'openai_compatible' && settings.customApi?.apiKey
+        ? await generateViaOpenAiCompatible({
+            baseUrl: settings.customApi.baseUrl,
+            apiKey: settings.customApi.apiKey,
+            model: settings.customApi.model,
+            systemPrompt: sysPrompt,
+            prompt: userPrompt,
+          })
+        : await generateViaLanguageServer({
+            systemPrompt: sysPrompt,
+            prompt: userPrompt,
+            preferredModel: settings.antigravityModel || 'auto',
+          });
 
     const jsonText = String(res.text || '')
       .replace(/^```(?:json)?\s*/i, '')
@@ -417,45 +297,34 @@ export async function enrichStyleProfileWithAI({ force = false } = {}) {
     }
 
     const parsed = JSON.parse(jsonText.slice(firstBrace, lastBrace + 1));
-    const dynamicTags = Array.isArray(parsed.tags)
-      ? parsed.tags
-          .map((t) => String(t || '').replace(/\u00b7/g, '').trim())
-          .filter((t) => t.length >= 2 && t.length <= 14)
-          .slice(0, 6)
-      : [];
-    const aiSummary = String(parsed.summary || '').replace(/\u00b7/g, '，').trim();
-    const avoidPatterns = Array.isArray(parsed.avoid)
-      ? parsed.avoid.map((a) => String(a || '').replace(/\u00b7/g, '，').trim()).filter(Boolean).slice(0, 4)
+    const predictorDislikes = Array.isArray(parsed.predictorDislikes)
+      ? parsed.predictorDislikes.slice(0, 4)
+      : Array.isArray(parsed.avoid)
+        ? parsed.avoid.slice(0, 3)
+        : [];
+    const agentDislikes = Array.isArray(parsed.agentDislikes)
+      ? parsed.agentDislikes.slice(0, 5)
       : [];
 
-    if (dynamicTags.length >= 3) {
-      const statDirective = base.traits.statDirective || base.traits.promptDirective;
-      const enriched = {
-        ...base,
-        aiDistilledAt: Date.now(),
-        aiFeedbackSeq: curFeedbackSeq,
-        traits: {
-          ...base.traits,
-          dynamicTags,
-          styleTags: dynamicTags,
-          aiSummary,
-          avoidPatterns,
-          promptDirective: aiSummary ? `${statDirective} ${aiSummary}` : base.traits.promptDirective,
-        },
-      };
-      writeJsonAtomic(STYLE_PROFILE_PATH, enriched, 0o600);
-      return enriched;
-    }
+    mergeAiDislikeCandidates({ predictorDislikes, agentDislikes });
+
+    const updatedProfile = {
+      ...base,
+      aiDistilledAt: Date.now(),
+      aiFeedbackSeq: curFeedbackSeq,
+    };
+    writeJsonAtomic(STYLE_PROFILE_PATH, updatedProfile, 0o600);
+    return updatedProfile;
   } catch {}
 
   return base;
 }
 
 export function shouldRefreshAiPersona(profile) {
-  if (!profile) return true;
-  if (!Array.isArray(profile.traits?.dynamicTags) || profile.traits.dynamicTags.length < 3) return true;
+  if (!profile || profile.version !== 2) return true;
+  if (!profile.aiDistilledAt) return true;
   const stats = getStats();
-  if ((stats.feedbackSeq || 0) - (profile.aiFeedbackSeq || 0) >= 4) return true;
+  if ((stats.feedbackSeq || 0) - (profile.aiFeedbackSeq || 0) >= 5) return true;
   if (Date.now() - (profile.aiDistilledAt || 0) >= AI_DISTILL_TTL_MS) return true;
   return false;
 }

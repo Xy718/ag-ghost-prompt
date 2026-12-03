@@ -177,7 +177,7 @@ export function isLowValueOrSkipOutput(text) {
   return false;
 }
 
-export function sanitizeSuggestedPlaceholder(rawText, profile) {
+export function sanitizeSuggestedPlaceholder(rawText) {
   if (!rawText) return '';
   let s = String(rawText).trim();
 
@@ -191,7 +191,7 @@ export function sanitizeSuggestedPlaceholder(rawText, profile) {
   if (SKIP_SENTINEL_RE.test(s)) return '__SKIP__';
 
   s = s
-    .replace(/^(?:建议(?:回复|输入|消息)?|下一句|用户(?:可能说)?|Placeholder|Draft)\s*[:：]\s*/i, '')
+    .replace(/^(?:建议(?:回复|输入|消息|提示词)?|下一句|用户(?:可能说)?|Placeholder|Draft)\s*[:：]\s*/i, '')
     .replace(/^["'“”‘’「」『』`]+|["'“”‘’「」『』`]+$/g, '')
     .replace(/\u00b7/g, '，')
     .replace(/\s{2,}/g, ' ')
@@ -199,37 +199,35 @@ export function sanitizeSuggestedPlaceholder(rawText, profile) {
 
   if (isLowValueOrSkipOutput(s)) return '__SKIP__';
 
-  const periodRatio = profile?.traits?.endsWithPeriodRatio ?? 0.15;
-  if (periodRatio < 0.35) {
-    s = s.replace(/[。.]$/, '');
-  }
-
-  if (s.length > 90) {
-    s = s.slice(0, 90).replace(/[，,、\s]+$/, '');
+  if (s.length > 96) {
+    s = s.slice(0, 96).replace(/[，,、\s]+$/, '');
   }
   if (s.length < 2) return '';
   return s;
 }
 
 export const DEFAULT_PREDICTOR_SYSTEM_TEMPLATE = [
-  '你是输入框跟进消息预测器（类似 OpenAI Codex 的 Composer Predictions）。',
-  '请站在【用户本人】第一人称视角，结合当前完整对话脉络，预判我接下来最可能发出的那 1 句话。',
+  '你是输入框下一步提示词预测与把关助手（类似 OpenAI Codex 的 Composer Predictions）。',
+  '请站在【用户本人】第一人称视角，结合当前多轮对话脉络与我的「反感行为清单」，判断本轮是否需要建议下一步提示词；若需要，帮我写出清晰、干脆、能提前卡住 AI 常见毛病的那 1 句话。',
   '',
   '【核心准则】',
   '1. {{输出格式要求}}',
-  '2. 角色严禁反转：你是向 AI 提要求或拍板的【用户】，严禁出现助手客服腔或“请详细阐述…”等套话。',
-  '3. 贴合我的说话风格：{{个人风格画像}}',
+  '2. 角色严禁反转：你是向 AI 下达指令、追问疑点或拍板决策的【用户】，严禁出现助手客服腔；不要刻意模仿口头禅或标点怪癖，用自然直接的大白话把意图说准（建议控制在 8~52 字以内）。',
+  '',
+  '{{预测器禁区清单}}',
+  '',
+  '{{AI执行避坑清单}}',
   '',
   '{{#按需克制模式}}',
-  '【宁缺毋滥（无需建议时只输出 NONE）】',
-  '并不是每一轮对话都需要建议！遇到以下任意场景，请直接只输出四个大写字母 NONE：',
-  '1. 纯解释或纯问答已闭环：我刚问了概念、计费或原理问题，助手已完整答完且末尾没有任何待拍板选项；',
-  '2. 任务已彻底收尾：代码已改完验证通过、Git 已提交或我刚说完收工确认，没有顺理成章的下一步动作；',
-  '3. 低价值客套水词：只能勉强编出“好的明白了”、“谢谢”、“还有什么可以优化吗”这类空洞水词时。',
+  '【宁缺毋滥门控（无需建议时只输出 NONE）】',
+  '并不是每一轮对话都需要建议！除上方预测禁区外，遇到以下场景也请直接只输出四个大写字母 NONE：',
+  '1. 纯解释或纯问答已闭环：刚问完概念、原理或状态，助手已完整答完且末尾没有任何待拍板选项；',
+  '2. 任务已彻底收尾：改动已验证通过、Git 已提交或刚完成收工确认，没有顺理成章的下一步动作；',
+  '3. 低价值客套水词：只能勉强编出“好的明白了”、“谢谢”、“还有什么可以优化吗”这类空话时。',
   '{{模式细分要求}}',
   '{{/按需克制模式}}',
   '',
-  '{{动态上下文注入}}',
+  '{{补充全局要求}}',
 ].join('\n');
 
 export function renderPredictorTemplate(templateStr, vars) {
@@ -244,35 +242,44 @@ export function renderPredictorTemplate(templateStr, vars) {
       .replace(/\{\{\/(?:按需克制模式|selective_mode)\}\}/g, '');
   }
 
-  const combinedDynamicContext = [
-    vars.avoidBlock,
+  const combinedExtras = [
     vars.customNotesBlock,
     vars.regenerateBlock,
     vars.acceptedSamplesBlock,
-    vars.utteranceExamplesBlock,
   ]
     .filter(Boolean)
     .join('\n');
 
+  const combinedLegacyDynamic = [
+    vars.predictorDislikesBlock,
+    vars.agentDislikesBlock,
+    combinedExtras,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
   const replacements = {
     '{{输出格式要求}}': vars.outputRule,
-    '{{个人风格画像}}': vars.styleDirective,
+    '{{预测器禁区清单}}': vars.predictorDislikesBlock,
+    '{{AI执行避坑清单}}': vars.agentDislikesBlock,
     '{{模式细分要求}}': vars.policyDetailRule,
-    '{{动态上下文注入}}': combinedDynamicContext,
-    '{{避坑准则}}': vars.avoidBlock,
-    '{{补充口吻偏好}}': vars.customNotesBlock,
+    '{{补充全局要求}}': combinedExtras,
     '{{已采纳正样本}}': vars.acceptedSamplesBlock,
-    '{{近期真实原句}}': vars.utteranceExamplesBlock,
-    // Backward-compatible English aliases
+    // Backward-compatible aliases
+    '{{个人风格画像}}': '直接清晰表达核心意图与约束，不模仿冗余口癖',
+    '{{动态上下文注入}}': combinedLegacyDynamic,
+    '{{避坑准则}}': vars.predictorDislikesBlock,
+    '{{补充口吻偏好}}': vars.customNotesBlock,
+    '{{近期真实原句}}': '',
     '{{core_duty}}': vars.coreDuty,
     '{{output_rule}}': vars.outputRule,
-    '{{style_directive}}': vars.styleDirective,
-    '{{avoid_block}}': vars.avoidBlock,
+    '{{style_directive}}': '直接清晰表达核心意图与约束',
+    '{{avoid_block}}': vars.predictorDislikesBlock,
     '{{custom_notes_block}}': vars.customNotesBlock,
     '{{regenerate_block}}': vars.regenerateBlock,
     '{{policy_detail_rule}}': vars.policyDetailRule,
     '{{accepted_samples_block}}': vars.acceptedSamplesBlock,
-    '{{utterance_examples_block}}': vars.utteranceExamplesBlock,
+    '{{utterance_examples_block}}': '',
   };
 
   for (const [token, val] of Object.entries(replacements)) {
@@ -288,7 +295,7 @@ export function renderPredictorTemplate(templateStr, vars) {
 
 export function buildPredictionPrompts({
   turnContext,
-  profile,
+  dislikeRules = [],
   stats,
   customStyleNotes = '',
   triggerPolicy = 'smart',
@@ -296,50 +303,62 @@ export function buildPredictionPrompts({
   customTemplate = '',
 }) {
   const mustGenerate = triggerPolicy === 'always';
-  const examplesBlock = (profile?.examples || [])
-    .slice(0, 6)
-    .map((ex, i) => `${i + 1}. ${ex}`)
-    .join('\n');
-
-  const avoidList = (profile?.traits?.avoidPatterns || []).slice(0, 3);
+  const activeRules = Array.isArray(dislikeRules) ? dislikeRules.filter((r) => r && r.enabled !== false && r.text) : [];
+  const predRules = activeRules.filter((r) => r.category !== 'agent').slice(0, 10);
+  const agentRules = activeRules.filter((r) => r.category === 'agent').slice(0, 10);
   const acceptedRecent = (stats?.acceptedSamples || []).slice(0, 4);
+
+  const predictorDislikesBlock =
+    predRules.length > 0
+      ? [
+          mustGenerate
+            ? '【我不喜欢的预测方式（手动生成时严禁触犯以下瞎猜行为，改从核实疑点或具体推进角度出词）】'
+            : '【我不喜欢的建议时机与预测禁区（命中以下任意情况请直接输出 NONE 或严格规避）】',
+          ...predRules.map((r) => `- ${r.text}`),
+        ].join('\n')
+      : '';
+
+  const agentDislikesBlock =
+    agentRules.length > 0
+      ? [
+          '【我不喜欢的 AI 执行毛病（仅当当前对话正涉及对应场景时，顺势把防踩坑要求自然带入这句提示词；无关场景切勿生搬硬套）】',
+          ...agentRules.map((r) => `- ${r.text}`),
+        ].join('\n')
+      : '';
 
   const policyDetailRule =
     triggerPolicy === 'strict'
-      ? '4. 当前为【严格强意图模式】：只有当助手明确抛出了问题/选项等用户拍板，或有极其明确的紧接操作（如立即测试/重启/部署）时才输出建议，其余一律输出 NONE。'
-      : '4. 只有当助手抛出了确认项/选项待拍板，或任务正处于推进中途（如方案刚定待开发、代码刚改完待测试验收、遇到风险待决策）能高置信度预测用户下一句具体指令时，才输出建议句子！';
+      ? '4. 当前为【仅强意图模式】：只有当助手明确抛出了问题或选项待拍板，或有极其明确的紧接验收动作时才输出建议，其余一律输出 NONE。'
+      : '4. 只有当助手抛出了确认项或选项待拍板，或任务正处于推进中途（如方案刚定待开发、代码刚改完待测试验收、发现疑点待追问）时，才输出高价值建议！';
 
   const intentHint = turnContext.asksChoiceOrConfirm
-    ? '助手在回复末尾提出了确认项、观点征询或选项。请站在“我（用户）”的视角，用我一贯干脆直接的口吻给出拍板回应或附加具体要求。'
+    ? '助手在回复末尾提出了待确认项或选项。若属于开放式复杂多选题或需要我提供未知业务参数，请按禁区输出 NONE；若是清晰的方案拍板或执行确认，请站在“我”的视角给出干脆明确的指令（若涉及上方反感的 AI 毛病场景可顺带叮嘱一句）。'
     : mustGenerate
-      ? '当前为用户主动点击手动生成（或开启了每轮必出模式），严禁输出 NONE！即使上一轮改动刚收尾或解答已闭环，也必须结合最近多轮目标脉络，站在“我（用户）”的视角，用我一贯的口吻给出最自然、有实质推进感的一步后续话语（如实际体验检查、边界情况追问、提交收尾或下一步具体推进想法；严禁输出空洞的“好的明白了”）。'
-      : '请先按【宁缺毋滥门控准则】判断当前回合是否有明确、高价值的自然下一步动作：若任务已闭环或纯解答无下文，直接输出 NONE；若有高置信度的推进/验收指令，用我本人的说话风格输出那 1 句话。';
+      ? '当前为用户主动点击手动生成（或开启了每轮必出模式），严禁输出 NONE！即使上一轮刚收尾，也请结合最近多轮脉络，站在“我”的视角给出有实质价值的一步后续提示词（如验证关键边界、排查潜在隐患或推进下一步动作；严禁输出空洞的“好的明白了”）。'
+      : '请先对照【预测禁区】与【宁缺毋滥门控】判断当前回合是否值得出词：若不该出或拿不准，直接输出 NONE；若有高置信度的推进或核验指令，直接输出那 1 句话。';
 
   const coreDuty = mustGenerate
-    ? '核心职责：站在【用户本人】第一人称视角，结合当前完整对话脉络，输出用户本人最可能紧接着敲出的那 1 句话。'
-    : '核心职责：站在【用户本人】第一人称视角，结合当前完整对话脉络，决定是否需要预测下一句输入；若需要，输出用户本人最可能敲出的那 1 句话。';
+    ? '核心职责：站在【用户本人】第一人称视角，结合当前对话脉络与反感清单，输出最有价值的那 1 句下一步提示词。'
+    : '核心职责：站在【用户本人】第一人称视角，结合当前对话脉络与反感清单，决定是否建议下一步提示词；若需要，输出那 1 句话。';
 
   const outputRule = mustGenerate
-    ? '只输出最终那 1 句用户会发的话本身（不要引号、编号、解释、前缀或换行；严禁输出 NONE 或留空）。'
-    : '要么只输出 NONE（代表本轮静默不出建议），要么只输出最终那 1 句用户会发的话本身（不要引号、编号、解释、前缀或换行）。';
+    ? '只输出最终那 1 句用户会发的提示词本身（不要引号、编号、解释、前缀或换行；严禁输出 NONE 或留空）。'
+    : '要么只输出 NONE（代表本轮静默不出建议），要么只输出最终那 1 句用户会发的提示词本身（不要引号、编号、解释、前缀或换行）。';
 
   const activeTemplate = String(customTemplate || '').trim() || DEFAULT_PREDICTOR_SYSTEM_TEMPLATE;
   const systemPrompt = renderPredictorTemplate(activeTemplate, {
     mustGenerate,
     coreDuty,
     outputRule,
-    styleDirective: profile?.traits?.promptDirective || '简短口语直给，句末不加句号',
-    avoidBlock: avoidList.length > 0 ? `4. 避坑准则（从用户过往未采纳记录提炼）：${avoidList.join('；')}` : '',
-    customNotesBlock: customStyleNotes ? `5. 用户补充口吻偏好：${customStyleNotes}` : '',
+    predictorDislikesBlock,
+    agentDislikesBlock,
+    customNotesBlock: customStyleNotes ? `【补充全局原则】：${customStyleNotes}` : '',
     regenerateBlock: previousSuggestion
-      ? `6. 换新切入点：本轮上一条候选是「${previousSuggestion}」，用户刚主动点击了重新生成，请换一个不同角度或不同关注点的自然下一句，严禁重复原句！`
+      ? `【换新切入点】：上一条候选是「${previousSuggestion}」，我刚点击了重新生成，请换一个不同关注点（如改为质疑核验或另一推进方向），严禁重复原句！`
       : '',
     policyDetailRule,
     acceptedSamplesBlock:
-      acceptedRecent.length > 0 ? `\n【该用户近期满意并直接采纳的句式】：${acceptedRecent.join(' / ')}` : '',
-    utteranceExamplesBlock: examplesBlock
-      ? `\n【该用户近期真实原句样本（仅模仿语气、长短与标点，内容必须贴合当前会话脉络）】\n${examplesBlock}`
-      : '',
+      acceptedRecent.length > 0 ? `【近期采纳过的高价值提示词参考】：${acceptedRecent.join(' / ')}` : '',
   });
 
   let arcLines = [];
@@ -465,7 +484,7 @@ export async function generatePredictionForConversation({
 
     const { systemPrompt, prompt } = buildPredictionPrompts({
       turnContext,
-      profile,
+      dislikeRules: settings.dislikeRules || [],
       stats,
       customStyleNotes: settings.customStyleNotes || '',
       triggerPolicy: effectivePolicy,
@@ -491,7 +510,7 @@ export async function generatePredictionForConversation({
     };
 
     let llmRes = await invokeModel(systemPrompt, prompt);
-    let suggestion = sanitizeSuggestedPlaceholder(llmRes.text, profile);
+    let suggestion = sanitizeSuggestedPlaceholder(llmRes.text);
 
     // If user explicitly clicked manual regenerate (or 'always' policy) and model still returned NONE/filler, retry once forcing a concrete action
     if (effectivePolicy === 'always' && (suggestion === '__SKIP__' || !suggestion)) {
@@ -499,7 +518,7 @@ export async function generatePredictionForConversation({
         systemPrompt,
         `${prompt}\n（补充强制要求：用户刚主动点击了手动生成按钮，严禁输出 NONE 或“好的明白了”等客套词，请直接给出 1 句具体的验证、测试或推进指令！）`
       );
-      suggestion = sanitizeSuggestedPlaceholder(llmRes.text, profile);
+      suggestion = sanitizeSuggestedPlaceholder(llmRes.text);
     }
 
     if (suggestion === '__SKIP__' || (!suggestion && effectivePolicy !== 'always')) {

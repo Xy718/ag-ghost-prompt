@@ -893,6 +893,162 @@ export function buildStudioStyles() {
     font-size: 11.5px;
     color: var(--gp-muted);
   }
+
+  /* Disliked Behaviors & Guardrails List */
+  .rule-add-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 12px;
+  }
+  @media (max-width: 600px) {
+    .rule-add-bar {
+      flex-wrap: wrap;
+    }
+  }
+
+  .rule-add-input {
+    flex: 1;
+    min-width: 180px;
+    border: 0;
+    outline: none;
+    background: transparent;
+    font-size: 13px;
+    height: 28px;
+    padding: 0 4px;
+    color: var(--gp-fg);
+  }
+  .rule-add-input::placeholder {
+    color: var(--gp-muted);
+  }
+
+  .rule-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 11px 14px 11px 16px;
+    border-bottom: 1px solid var(--gp-border);
+    transition: background-color 120ms ease;
+  }
+  .rule-row:last-child {
+    border-bottom: 0;
+  }
+  .rule-row:hover {
+    background: color-mix(in srgb, var(--gp-fg) 1.6%, transparent);
+  }
+  .rule-row.is-disabled .rule-body {
+    opacity: 0.46;
+  }
+
+  .rule-switch {
+    appearance: none;
+    width: 28px;
+    height: 16px;
+    border-radius: 9999px;
+    background: color-mix(in srgb, var(--gp-fg) 18%, transparent);
+    position: relative;
+    cursor: pointer;
+    margin: 3px 0 0;
+    flex: none;
+    transition: background-color 150ms var(--gp-ease);
+  }
+  .rule-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--gp-bg);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    transition: transform 150ms var(--gp-ease);
+  }
+  .rule-switch:checked {
+    background: var(--gp-fg);
+  }
+  .rule-switch:checked::after {
+    transform: translateX(12px);
+  }
+
+  .rule-body {
+    flex: 1;
+    min-width: 0;
+    transition: opacity 140ms ease;
+  }
+
+  .rule-edit-area {
+    display: block;
+    width: 100%;
+    border: 0;
+    outline: none;
+    resize: none;
+    overflow: hidden;
+    background: transparent;
+    padding: 1px 4px;
+    margin: -1px -4px;
+    border-radius: 5px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: var(--gp-fg);
+    transition: background-color 120ms ease;
+  }
+  .rule-edit-area:hover {
+    background: var(--gp-subtle);
+  }
+  .rule-edit-area:focus {
+    background: var(--gp-hover);
+  }
+
+  .rule-meta {
+    margin-top: 4px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--gp-muted);
+  }
+
+  .rule-badge {
+    display: inline-flex;
+    align-items: center;
+    height: 18px;
+    padding: 0 6px;
+    border-radius: 4px;
+    background: var(--gp-subtle);
+    border: 1px solid var(--gp-border);
+    font-size: 10.5px;
+    color: var(--gp-muted);
+  }
+  .rule-badge.ai {
+    color: var(--gp-fg-2);
+  }
+
+  .rule-del-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--gp-muted);
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    opacity: 0;
+    transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+  }
+  .rule-row:hover .rule-del-btn,
+  .rule-del-btn:focus-visible {
+    opacity: 0.78;
+  }
+  .rule-del-btn:hover {
+    opacity: 1 !important;
+    background: var(--gp-hover);
+    color: var(--gp-fg);
+  }
   `;
 }
 
@@ -924,8 +1080,8 @@ export function buildStudioBodyHtml() {
           </button>
 
           <button type="button" class="nav-item" data-tab="persona">
-            <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-            <span>我的说话风格画像</span>
+            <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+            <span>反感行为与避坑</span>
           </button>
 
           <button type="button" class="nav-item" data-tab="history">
@@ -1059,7 +1215,7 @@ export function buildStudioBodyHtml() {
             <div id="row-ag-model" class="setting-row">
               <div>
                 <div class="row-title">内置轻量模型</div>
-                <div class="row-desc">用于生成输入框建议与提炼个人说话习惯</div>
+                <div class="row-desc">用于生成输入框建议与从历史纠偏中提炼反感行为</div>
               </div>
               <div class="select-wrap">
                 <select id="select-ag-model" class="clean-select">
@@ -1109,7 +1265,7 @@ export function buildStudioBodyHtml() {
                   <span>1. 跟进建议生成提示词</span>
                 </button>
                 <button type="button" id="btn-tab-p2" class="doc-tab" data-pkind="profiler">
-                  <span>2. 风格画像蒸馏提示词</span>
+                  <span>2. 反感行为提炼提示词</span>
                 </button>
               </div>
 
@@ -1142,61 +1298,60 @@ export function buildStudioBodyHtml() {
           </div>
 
           <div class="doc-foot-hint">
-            <span id="prompt-foot-desc">提示：停笔 0.5 秒或按 ⌘S 即自动保存生效；切换到「生效全文」可查看代入个人画像后的完整输入</span>
+            <span id="prompt-foot-desc">提示：停笔 0.5 秒或按 ⌘S 即自动保存生效；切换到「生效全文」可查看代入反感清单后的完整输入</span>
           </div>
         </section>
 
-        <!-- VIEW 3: SPEAKING STYLE PERSONA -->
+        <!-- VIEW 3: DISLIKED BEHAVIORS & GUARDRAILS -->
         <section id="view-persona" hidden>
           <header class="page-hd">
             <div>
-              <h1 class="page-title">我的说话风格画像</h1>
-              <p class="page-desc">离线分析本地历史对话原句，结合每次采纳或忽略反馈持续进化</p>
+              <h1 class="page-title">反感行为与避坑清单</h1>
+              <p class="page-desc">列出你不喜欢的建议时机与 AI 执行毛病，让预测器少添乱，并在写提示词时替你提前设防</p>
             </div>
-            <button id="btn-refresh-profile" type="button" class="btn-quiet">↻ 重新扫描提炼</button>
+            <button id="btn-refresh-profile" type="button" class="btn-quiet">↻ 从历史对话提炼</button>
           </header>
 
           <div class="group-frame">
-            <div class="stat-inline-bar">
-              <span><strong id="p-sessions">0</strong>已扫会话</span>
-              <span><strong id="p-samples">0</strong>有效语料</span>
-              <span><strong id="p-median">--</strong>典型句长</span>
-              <span><strong id="p-noperiod">--</strong>免句号习惯</span>
-            </div>
-
-            <div class="list-row">
-              <div class="row-desc" style="margin:0 0 8px;">识别到的说话与协作标签</div>
-              <div id="style-tags" class="pill-wrap"></div>
-            </div>
-
-            <div class="list-row">
-              <div class="row-desc" style="margin:0 0 5px;">AI 归纳的口吻指令</div>
-              <div id="ai-persona-summary" style="font-size:12.5px;color:var(--gp-fg-2);line-height:1.55;"></div>
-            </div>
-
-            <div id="avoid-patterns-row" class="list-row" hidden>
-              <div class="row-desc" style="margin:0 0 8px;">从「未采纳」记录自动学习的避坑项</div>
-              <div id="avoid-tags" class="pill-wrap"></div>
+            <div class="rule-add-bar">
+              <div class="seg" id="seg-new-rule-cat">
+                <button type="button" class="seg-btn active" data-rcat="predictor">防蠢建议</button>
+                <button type="button" class="seg-btn" data-rcat="agent">防 AI 踩坑</button>
+              </div>
+              <input id="input-new-rule" type="text" class="rule-add-input" autocomplete="off" placeholder="添加你不喜欢的建议情况，按回车直接加入清单..." />
+              <button id="btn-add-rule" type="button" class="btn-quiet">+ 添加</button>
             </div>
           </div>
 
           <div class="section-label" style="display:flex;justify-content:space-between;align-items:center;">
-            <span>长期补充口吻偏好（可选）</span>
+            <span>一、不喜欢的建议时机与方式（防蠢建议）</span>
+            <span id="pred-rule-count" style="font-weight:400;">已启用 0 条</span>
+          </div>
+          <div id="list-pred-rules" class="group-frame"></div>
+
+          <div class="section-label" style="display:flex;justify-content:space-between;align-items:center;">
+            <span>二、不喜欢的 AI 执行毛病（写提示词时按需设防）</span>
+            <span id="agent-rule-count" style="font-weight:400;">已启用 0 条</span>
+          </div>
+          <div id="list-agent-rules" class="group-frame"></div>
+
+          <div class="section-label" style="display:flex;justify-content:space-between;align-items:center;">
+            <span>补充全局原则（可选）</span>
             <span id="notes-save-hint" style="font-weight:400;">自动保存生效</span>
           </div>
           <div class="group-frame">
-            <textarea id="input-style-notes" class="notes-area" placeholder="输入你希望始终遵守的口吻或推进习惯，例如：偏向简短直接、不用句号收尾、改完代码优先让我验证效果"></textarea>
+            <textarea id="input-style-notes" class="notes-area" placeholder="补充其他长期要求，例如：公开仓库推送前必须检查隐私与提交邮箱；操作桌面应用优先后台执行不抢鼠标"></textarea>
           </div>
 
-          <div class="section-label" style="display:flex;justify-content:space-between;align-items:center;">
-            <span>本地语料与反馈样本</span>
-            <div class="seg" id="seg-corpus-tab">
-              <button type="button" class="seg-btn active" data-ctab="raw">近期真实原句</button>
-              <button type="button" class="seg-btn" data-ctab="feedback">采纳与未采纳对照</button>
+          <div class="section-label" style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span>近期未采纳与历史纠偏线索 <span id="signal-scan-meta" style="font-weight:400;margin-left:6px;"></span></span>
+            <div class="seg" id="seg-signal-tab">
+              <button type="button" class="seg-btn active" data-stab="ignored">未采纳对比</button>
+              <button type="button" class="seg-btn" data-stab="corrections">历史纠偏原句</button>
             </div>
           </div>
-          <div id="sample-list" class="group-frame"></div>
-          <div id="feedback-contrast-list" class="group-frame" hidden></div>
+          <div id="ignored-signal-list" class="group-frame"></div>
+          <div id="correction-signal-list" class="group-frame" hidden></div>
         </section>
 
         <!-- VIEW 4: ACTIVITY & CONTRAST LOG -->
@@ -1239,20 +1394,35 @@ export function buildSharedControllerScript() {
     let promptSaveTimer = null;
     let notesSaveTimer = null;
 
+    let newRuleCategory = 'predictor';
     const promptDrafts = {
       predictor: null,
       profiler: null,
     };
 
     const PREDICTOR_VARS = [
-      { token: '{{个人风格画像}}', desc: '自动提炼的口吻与句长特征指令' },
+      { token: '{{预测器禁区清单}}', desc: '注入已启用的防蠢建议与禁出场景规则' },
+      { token: '{{AI执行避坑清单}}', desc: '注入已启用的防 AI 踩坑红线（按场景带入）' },
       { token: '{{输出格式要求}}', desc: '单句输出与是否允许 NONE 规则' },
       { token: '{{模式细分要求}}', desc: '智能按需或仅强意图细分条件' },
-      { token: '{{动态上下文注入}}', desc: '汇总注入避坑项、备注与参考原句' },
-      { token: '{{避坑准则}}', desc: '单独插入历史未采纳避坑项' },
-      { token: '{{补充口吻偏好}}', desc: '单独插入长期补充口吻备注' },
-      { token: '{{近期真实原句}}', desc: '单独插入近期真实提问样本' },
+      { token: '{{补充全局要求}}', desc: '注入补充全局原则与重生成指引' },
+      { token: '{{已采纳正样本}}', desc: '注入近期采纳过的高价值提示词参考' },
     ];
+
+    function normalizeKeyClient(text) {
+      return String(text || '')
+        .toLowerCase()
+        .replace(/[\s，,。.！!？?；;：:“”"'「」『』（）()【】\[\]\-_/\\]/g, '')
+        .slice(0, 64);
+    }
+
+    function fitRuleTextarea(el) {
+      if (!el) return;
+      el.style.height = 'auto';
+      if (el.scrollHeight > 0) {
+        el.style.height = el.scrollHeight + 'px';
+      }
+    }
 
     function autoGrowTextarea(el) {
       if (!el || el.hidden) return;
@@ -1271,6 +1441,8 @@ export function buildSharedControllerScript() {
       $('view-history').hidden = tabName !== 'history';
       if (tabName === 'prompts') {
         syncPromptStudio();
+      } else if (tabName === 'persona') {
+        document.querySelectorAll('.rule-edit-area').forEach((ta) => fitRuleTextarea(ta));
       }
     }
 
@@ -1305,7 +1477,6 @@ export function buildSharedControllerScript() {
         return `[System Prompt]\n${sys}\n\n[User Prompt 输入语料]\n${usr}`;
       }
 
-      const profile = latestSnap?.profile || {};
       const stats = latestSnap?.stats || {};
       const policy = currentSettings?.triggerPolicy || 'smart';
       const mustGenerate = policy === 'always';
@@ -1321,51 +1492,63 @@ export function buildSharedControllerScript() {
           .replace(/\{\{\/(?:按需克制模式|selective_mode)\}\}/g, '');
       }
 
-      const examplesBlock = (profile?.examples || [])
-        .slice(0, 6)
-        .map((ex, i) => `${i + 1}. ${ex}`)
-        .join('\n');
-      const avoidList = (profile?.traits?.avoidPatterns || []).slice(0, 3);
+      const activeRules = (currentSettings?.dislikeRules || []).filter((r) => r && r.enabled !== false && r.text);
+      const predRules = activeRules.filter((r) => r.category !== 'agent');
+      const agentRules = activeRules.filter((r) => r.category === 'agent');
       const acceptedRecent = (stats?.acceptedSamples || []).slice(0, 4);
       const notes = String(currentSettings?.customStyleNotes || '').trim();
 
-      const avoidBlock = avoidList.length > 0 ? `避坑准则：${avoidList.join('；')}` : '';
-      const customNotesBlock = notes ? `补充口吻偏好：${notes}` : '';
-      const acceptedBlock =
-        acceptedRecent.length > 0 ? `\n【近期直接采纳句式】：${acceptedRecent.join(' / ')}` : '';
-      const utteranceBlock = examplesBlock ? `\n【近期真实原句样本】\n${examplesBlock}` : '';
+      const predBlock =
+        predRules.length > 0
+          ? [
+              mustGenerate
+                ? '【我不喜欢的预测方式（手动生成时严禁触犯以下瞎猜行为）】'
+                : '【我不喜欢的建议时机与预测禁区（命中任意情况请直接输出 NONE 或严格规避）】',
+              ...predRules.map((r) => `- ${r.text}`),
+            ].join('\n')
+          : '';
 
-      const combinedDynamic = [avoidBlock, customNotesBlock, acceptedBlock, utteranceBlock]
-        .filter(Boolean)
-        .join('\n');
+      const agentBlock =
+        agentRules.length > 0
+          ? [
+              '【我不喜欢的 AI 执行毛病（仅当当前对话正涉及对应场景时，顺势把防踩坑要求自然带入提示词；无关场景切勿生搬硬套）】',
+              ...agentRules.map((r) => `- ${r.text}`),
+            ].join('\n')
+          : '';
+
+      const customNotesBlock = notes ? `【补充全局原则】：${notes}` : '';
+      const acceptedBlock =
+        acceptedRecent.length > 0 ? `【近期采纳过的高价值提示词参考】：${acceptedRecent.join(' / ')}` : '';
+      const combinedExtras = [customNotesBlock, acceptedBlock].filter(Boolean).join('\n');
 
       const outputRule = mustGenerate
-        ? '只输出最终那 1 句用户会发的话本身（不要引号、编号、解释或换行；严禁输出 NONE）。'
-        : '要么只输出 NONE（代表本轮静默不出建议），要么只输出最终那 1 句用户会发的话本身。';
+        ? '只输出最终那 1 句用户会发的提示词本身（不要引号、编号、解释或换行；严禁输出 NONE）。'
+        : '要么只输出 NONE（代表本轮静默不出建议），要么只输出最终那 1 句用户会发的提示词本身。';
 
       const policyDetail =
         policy === 'strict'
           ? '4. 当前为仅强意图模式：仅当助手明确抛出问题或选项待拍板时才输出建议，其余一律输出 NONE。'
           : '4. 仅当存在明确待确认项或顺理成章的下一步推进动作时才输出建议句子。';
 
-      const styleDir = profile?.traits?.promptDirective || '简短口语直给，句末免句号';
-
       const map = {
         '{{输出格式要求}}': outputRule,
-        '{{个人风格画像}}': styleDir,
+        '{{预测器禁区清单}}': predBlock,
+        '{{AI执行避坑清单}}': agentBlock,
         '{{模式细分要求}}': policyDetail,
-        '{{动态上下文注入}}': combinedDynamic,
-        '{{避坑准则}}': avoidBlock,
-        '{{补充口吻偏好}}': customNotesBlock,
+        '{{补充全局要求}}': combinedExtras,
         '{{已采纳正样本}}': acceptedBlock,
-        '{{近期真实原句}}': utteranceBlock,
+        '{{个人风格画像}}': '直接清晰表达核心意图与约束',
+        '{{动态上下文注入}}': [predBlock, agentBlock, combinedExtras].filter(Boolean).join('\n\n'),
+        '{{避坑准则}}': predBlock,
+        '{{补充口吻偏好}}': customNotesBlock,
+        '{{近期真实原句}}': '',
         '{{output_rule}}': outputRule,
-        '{{style_directive}}': styleDir,
+        '{{style_directive}}': '直接清晰表达核心意图与约束',
         '{{policy_detail_rule}}': policyDetail,
-        '{{avoid_block}}': avoidBlock,
+        '{{avoid_block}}': predBlock,
         '{{custom_notes_block}}': customNotesBlock,
         '{{accepted_samples_block}}': acceptedBlock,
-        '{{utterance_examples_block}}': utteranceBlock,
+        '{{utterance_examples_block}}': '',
         '{{core_duty}}': '',
         '{{regenerate_block}}': '',
       };
@@ -1420,8 +1603,8 @@ export function buildSharedControllerScript() {
 
       $('prompt-foot-desc').textContent =
         activePromptKind === 'predictor'
-          ? '停笔 0.5 秒自动保存，下一轮对话立即按此提示词生成跟进建议'
-          : '停笔 0.5 秒自动保存；点击右上角「▶ 试跑」可立即用新规则重算你的个人说话画像（请保留 JSON 字段名）';
+          ? '停笔 0.5 秒自动保存，下一轮对话立即结合你的反感清单生成提示词'
+          : '停笔 0.5 秒自动保存；点击右上角「▶ 试跑」可立即扫描历史纠偏补充新规则（请保留 JSON 字段名）';
 
       // Build variable popover options
       const pop = $('var-popover');
@@ -1671,67 +1854,148 @@ export function buildSharedControllerScript() {
         }
       }
 
-      // Persona View
-      $('p-sessions').textContent = String(profile?.scannedSessions ?? 0);
-      $('p-samples').textContent = `${profile?.sampleCount ?? 0} 条`;
-      $('p-median').textContent = `${profile?.traits?.medianLength ?? 22} 字`;
-      $('p-noperiod').textContent = `${Math.round((1 - (profile?.traits?.endsWithPeriodRatio ?? 0.15)) * 100)}%`;
+      // Disliked Behaviors & Guardrails View
+      const allRules = Array.isArray(currentSettings.dislikeRules) ? currentSettings.dislikeRules : [];
+      const predRules = allRules.filter((r) => r.category !== 'agent');
+      const agentRules = allRules.filter((r) => r.category === 'agent');
+      $('pred-rule-count').textContent = `已启用 ${predRules.filter((r) => r.enabled !== false).length} / ${predRules.length} 条`;
+      $('agent-rule-count').textContent = `已启用 ${agentRules.filter((r) => r.enabled !== false).length} / ${agentRules.length} 条`;
 
-      const tagsEl = $('style-tags');
-      tagsEl.innerHTML = '';
-      for (const t of profile?.traits?.styleTags || []) {
-        const sp = document.createElement('span');
-        sp.className = 'clean-pill';
-        sp.textContent = t;
-        tagsEl.appendChild(sp);
+      function renderRuleGroup(containerEl, groupRules, emptyText) {
+        if (!containerEl) return;
+        if (containerEl.contains(document.activeElement) && document.activeElement?.classList?.contains('rule-edit-area')) {
+          return;
+        }
+        containerEl.innerHTML = '';
+        if (groupRules.length === 0) {
+          containerEl.innerHTML = `<div class="list-row" style="color:var(--gp-muted);">${emptyText}</div>`;
+          return;
+        }
+        for (const rule of groupRules) {
+          const row = document.createElement('div');
+          row.className = 'rule-row' + (rule.enabled === false ? ' is-disabled' : '');
+
+          const chk = document.createElement('input');
+          chk.type = 'checkbox';
+          chk.className = 'rule-switch';
+          chk.checked = rule.enabled !== false;
+          chk.title = rule.enabled !== false ? '点击暂停此条规则' : '点击启用此条规则';
+          chk.addEventListener('change', () => {
+            const next = (currentSettings.dislikeRules || []).map((r) =>
+              r.id === rule.id ? { ...r, enabled: chk.checked } : r
+            );
+            savePatch({ dislikeRules: next });
+          });
+
+          const body = document.createElement('div');
+          body.className = 'rule-body';
+
+          const ta = document.createElement('textarea');
+          ta.className = 'rule-edit-area';
+          ta.rows = 1;
+          ta.spellcheck = false;
+          ta.value = rule.text || '';
+          ta.addEventListener('input', () => fitRuleTextarea(ta));
+          ta.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+              e.preventDefault();
+              ta.blur();
+            }
+          });
+          ta.addEventListener('blur', () => {
+            const trimmed = ta.value.trim();
+            if (!trimmed) {
+              ta.value = rule.text || '';
+              fitRuleTextarea(ta);
+              return;
+            }
+            if (trimmed !== rule.text) {
+              const next = (currentSettings.dislikeRules || []).map((r) =>
+                r.id === rule.id ? { ...r, text: trimmed, source: 'manual' } : r
+              );
+              savePatch({ dislikeRules: next });
+            }
+          });
+
+          const meta = document.createElement('div');
+          meta.className = 'rule-meta';
+          const badge = document.createElement('span');
+          badge.className = 'rule-badge' + (rule.source === 'ai' ? ' ai' : '');
+          badge.textContent =
+            rule.source === 'ai' ? 'AI 提炼' : rule.source === 'manual' ? '手动维护' : '默认内置';
+          meta.appendChild(badge);
+          if (rule.reason) {
+            const rsn = document.createElement('span');
+            rsn.textContent = rule.reason;
+            meta.appendChild(rsn);
+          }
+
+          body.appendChild(ta);
+          body.appendChild(meta);
+
+          const del = document.createElement('button');
+          del.type = 'button';
+          del.className = 'rule-del-btn';
+          del.title = '移除此条（后续扫描不会再自动加回）';
+          del.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+          del.addEventListener('click', () => {
+            const nextRules = (currentSettings.dislikeRules || []).filter((r) => r.id !== rule.id);
+            const prevDismissed = Array.isArray(currentSettings.dismissedRuleKeys)
+              ? currentSettings.dismissedRuleKeys
+              : [];
+            const nextDismissed = Array.from(
+              new Set([...prevDismissed, rule.id, normalizeKeyClient(rule.text)].filter(Boolean))
+            );
+            savePatch({ dislikeRules: nextRules, dismissedRuleKeys: nextDismissed });
+          });
+
+          row.appendChild(chk);
+          row.appendChild(body);
+          row.appendChild(del);
+          containerEl.appendChild(row);
+          if (activeTab === 'persona') {
+            requestAnimationFrame(() => fitRuleTextarea(ta));
+          }
+        }
       }
 
-      $('ai-persona-summary').textContent =
-        profile?.traits?.promptDirective || '简短口语直给，句末免句号';
-
-      const avoids = profile?.traits?.avoidPatterns || [];
-      $('avoid-patterns-row').hidden = avoids.length === 0;
-      const avoidEl = $('avoid-tags');
-      avoidEl.innerHTML = '';
-      for (const a of avoids) {
-        const sp = document.createElement('span');
-        sp.className = 'clean-pill warn';
-        sp.textContent = a;
-        avoidEl.appendChild(sp);
-      }
+      renderRuleGroup(
+        $('list-pred-rules'),
+        predRules,
+        '暂无防蠢建议规则，可在上方输入框添加或点击右上角从历史对话提炼'
+      );
+      renderRuleGroup(
+        $('list-agent-rules'),
+        agentRules,
+        '暂无防 AI 踩坑红线，可在上方切换到「防 AI 踩坑」后添加'
+      );
 
       if (document.activeElement !== $('input-style-notes')) {
         $('input-style-notes').value = currentSettings.customStyleNotes || '';
       }
 
-      const sList = $('sample-list');
-      sList.innerHTML = '';
-      for (const ex of (profile?.examples || []).slice(0, 10)) {
-        const div = document.createElement('div');
-        div.className = 'list-row';
-        div.textContent = ex;
-        sList.appendChild(div);
+      $('signal-scan-meta').textContent = `（已扫描 ${profile?.scannedSessions ?? 0} 个会话，捕获 ${profile?.correctionCount ?? 0} 条纠偏原句）`;
+
+      function prefillQuickRule(cat, draftText) {
+        newRuleCategory = cat;
+        document.querySelectorAll('#seg-new-rule-cat .seg-btn').forEach((b) => {
+          b.classList.toggle('active', b.dataset.rcat === cat);
+        });
+        const inp = $('input-new-rule');
+        inp.value = draftText;
+        inp.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setTimeout(() => {
+          inp.focus();
+          inp.select();
+        }, 120);
       }
 
-      const fcList = $('feedback-contrast-list');
-      fcList.innerHTML = '';
-      const accS = (stats?.acceptedSamples || []).slice(0, 5);
-      const ignS = (stats?.ignoredSamples || []).slice(0, 6);
-      if (accS.length === 0 && ignS.length === 0) {
-        fcList.innerHTML = '<div class="list-row" style="color:var(--gp-muted);">日常发送消息后将自动积累正负样本</div>';
+      const ignList = $('ignored-signal-list');
+      ignList.innerHTML = '';
+      const ignS = (stats?.ignoredSamples || []).slice(0, 10);
+      if (ignS.length === 0) {
+        ignList.innerHTML = '<div class="list-row" style="color:var(--gp-muted);">日常忽略不合适的预测后，此处会自动记录对比供提炼避坑规则</div>';
       } else {
-        for (const s of accS) {
-          const d = document.createElement('div');
-          d.className = 'list-row row-flex';
-          const sp = document.createElement('span');
-          sp.textContent = s;
-          const tag = document.createElement('span');
-          tag.className = 'clean-pill ok';
-          tag.textContent = '已采纳';
-          d.appendChild(sp);
-          d.appendChild(tag);
-          fcList.appendChild(d);
-        }
         for (const item of ignS) {
           const d = document.createElement('div');
           d.className = 'list-row';
@@ -1740,20 +2004,58 @@ export function buildSharedControllerScript() {
           const top = document.createElement('div');
           top.className = 'row-flex';
           const sp = document.createElement('span');
-          sp.textContent = `预测：「${predStr}」`;
-          const tag = document.createElement('span');
-          tag.className = 'clean-pill warn';
-          tag.textContent = '未采纳';
+          sp.textContent = `未采纳预测：「${predStr}」`;
+          const actBtn = document.createElement('button');
+          actBtn.type = 'button';
+          actBtn.className = 'btn-text';
+          actBtn.textContent = '+ 设为禁区';
+          actBtn.addEventListener('click', () => {
+            prefillQuickRule('predictor', `遇到类似场景时不要盲目建议「${predStr.slice(0, 26)}」`);
+          });
           top.appendChild(sp);
-          top.appendChild(tag);
+          top.appendChild(actBtn);
           d.appendChild(top);
           if (actStr) {
             const sub = document.createElement('div');
             sub.className = 'sub-note';
-            sub.textContent = `实际发出：「${actStr}」`;
+            sub.textContent = `你实际发送：「${actStr}」`;
             d.appendChild(sub);
           }
-          fcList.appendChild(d);
+          ignList.appendChild(d);
+        }
+      }
+
+      const corrList = $('correction-signal-list');
+      corrList.innerHTML = '';
+      const corrS = (profile?.correctionSamples || []).slice(0, 12);
+      if (corrS.length === 0) {
+        corrList.innerHTML = '<div class="list-row" style="color:var(--gp-muted);">暂未捕获到明显纠偏原句</div>';
+      } else {
+        for (const c of corrS) {
+          const d = document.createElement('div');
+          d.className = 'list-row';
+          const top = document.createElement('div');
+          top.className = 'row-flex';
+          const sp = document.createElement('span');
+          const txt = typeof c === 'string' ? c : c.text || '';
+          sp.textContent = txt;
+          const actBtn = document.createElement('button');
+          actBtn.type = 'button';
+          actBtn.className = 'btn-text';
+          actBtn.textContent = '+ 设为红线';
+          actBtn.addEventListener('click', () => {
+            prefillQuickRule('agent', txt.slice(0, 60));
+          });
+          top.appendChild(sp);
+          top.appendChild(actBtn);
+          d.appendChild(top);
+          if (typeof c === 'object' && c.prevBrief) {
+            const sub = document.createElement('div');
+            sub.className = 'sub-note';
+            sub.textContent = `前文背景：${c.prevBrief}`;
+            d.appendChild(sub);
+          }
+          corrList.appendChild(d);
         }
       }
 
@@ -1839,7 +2141,53 @@ export function buildSharedControllerScript() {
       });
     });
 
-    // Persona Auto-Save Notes + Sub-tabs
+    // Quick Add Dislike Rule + Notes + Signal Sub-tabs
+    document.querySelectorAll('#seg-new-rule-cat .seg-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        newRuleCategory = btn.dataset.rcat;
+        document.querySelectorAll('#seg-new-rule-cat .seg-btn').forEach((b) => {
+          b.classList.toggle('active', b === btn);
+        });
+        $('input-new-rule').placeholder =
+          newRuleCategory === 'agent'
+            ? '添加讨厌的 AI 执行毛病（如：改完代码必须先跑通测试再回复），按回车加入...'
+            : '添加不喜欢的建议情况（如：没等我看完报错日志前别催我重试），按回车加入...';
+        $('input-new-rule').focus();
+      });
+    });
+
+    async function handleAddRule() {
+      const inp = $('input-new-rule');
+      const text = inp.value.trim();
+      if (text.length < 2) return;
+      const newRule = {
+        id: `manual-${Date.now().toString(36)}`,
+        category: newRuleCategory,
+        text,
+        source: 'manual',
+        reason: '手动添加',
+        enabled: true,
+      };
+      inp.value = '';
+      const prevRules = Array.isArray(currentSettings.dislikeRules) ? currentSettings.dislikeRules : [];
+      const prevDismissed = Array.isArray(currentSettings.dismissedRuleKeys) ? currentSettings.dismissedRuleKeys : [];
+      const normK = normalizeKeyClient(text);
+      await savePatch({
+        dislikeRules: [newRule, ...prevRules],
+        dismissedRuleKeys: prevDismissed.filter((k) => k !== normK),
+      });
+    }
+
+    $('btn-add-rule').addEventListener('click', () => {
+      handleAddRule().catch(() => {});
+    });
+    $('input-new-rule').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing) {
+        e.preventDefault();
+        handleAddRule().catch(() => {});
+      }
+    });
+
     $('input-style-notes').addEventListener('input', () => {
       $('notes-save-hint').textContent = '待保存...';
       clearTimeout(notesSaveTimer);
@@ -1849,27 +2197,27 @@ export function buildSharedControllerScript() {
       }, 520);
     });
 
-    document.querySelectorAll('#seg-corpus-tab .seg-btn').forEach((btn) => {
+    document.querySelectorAll('#seg-signal-tab .seg-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const mode = btn.dataset.ctab;
-        document.querySelectorAll('#seg-corpus-tab .seg-btn').forEach((b) => {
+        const mode = btn.dataset.stab;
+        document.querySelectorAll('#seg-signal-tab .seg-btn').forEach((b) => {
           b.classList.toggle('active', b === btn);
         });
-        $('sample-list').hidden = mode !== 'raw';
-        $('feedback-contrast-list').hidden = mode !== 'feedback';
+        $('ignored-signal-list').hidden = mode !== 'ignored';
+        $('correction-signal-list').hidden = mode !== 'corrections';
       });
     });
 
     $('btn-refresh-profile').addEventListener('click', async () => {
       const btn = $('btn-refresh-profile');
       btn.disabled = true;
-      btn.textContent = '提炼中...';
+      btn.textContent = '扫描提炼中...';
       try {
         const snap = await transport.refreshProfile();
         renderSnapshot(snap);
       } finally {
         btn.disabled = false;
-        btn.textContent = '↻ 重新扫描提炼';
+        btn.textContent = '↻ 从历史对话提炼';
       }
     });
 
@@ -1953,8 +2301,8 @@ export function buildSharedControllerScript() {
         } else {
           const snap = await transport.refreshProfile();
           renderSnapshot(snap);
-          const tags = (snap?.profile?.traits?.styleTags || []).join('、');
-          txt.textContent = `蒸馏完成！最新提炼标签：${tags}`;
+          const enabledRules = (snap?.settings?.dislikeRules || []).filter((r) => r.enabled !== false);
+          txt.textContent = `提炼完成！当前共启用 ${enabledRules.length} 条反感行为与避坑规则（可在左侧「反感行为与避坑」查看与编辑）`;
         }
       } catch (err) {
         txt.textContent = '试跑异常：' + (err?.message || err);
@@ -1982,7 +2330,7 @@ export function buildSharedControllerScript() {
       btn.disabled = true;
       $('sandbox-input').value = '';
       updateSandboxVisibility();
-      $('sandbox-status').textContent = '正在按你的说话风格生成建议...';
+      $('sandbox-status').textContent = '正在结合你的反感行为避坑清单生成建议...';
       try {
         const res = await transport.runDemoPredict();
         sandboxGenerating = false;
