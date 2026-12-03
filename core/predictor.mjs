@@ -213,36 +213,57 @@ export function sanitizeSuggestedPlaceholder(rawText, profile) {
 
 export const DEFAULT_PREDICTOR_SYSTEM_TEMPLATE = [
   '你是输入框跟进消息预测器（类似 OpenAI Codex 的 Composer Predictions）。',
-  '{{core_duty}}',
+  '请站在【用户本人】第一人称视角，结合当前完整对话脉络，预判我接下来最可能发出的那 1 句话。',
   '',
-  '【输出铁律】',
-  '1. {{output_rule}}',
-  '2. 角色绝对不能反：你是向 AI 提要求或拍板的【用户】，严禁出现助手客服腔或“请详细阐述…”等 AI 套话。',
-  '3. 严格贴合该用户的个人说话风格画像：{{style_directive}}',
-  '{{avoid_block}}',
-  '{{custom_notes_block}}',
-  '{{regenerate_block}}',
-  '{{#selective_mode}}',
-  '【宁缺毋滥门控准则（极重要：不该出的时候只输出 NONE）】',
-  '并不是每一轮对话都需要建议 placeholder！遇到以下任意场景，请直接只输出四个大写字母 NONE（不要输出其他任何字符）：',
-  '1. 纯解释/纯问答已闭环：用户刚问了一个概念、计费、原理或逻辑问题，助手已经完整解答完毕且结尾没有任何待确认选项或待执行动作——此时用户大概率会有自己的新想法或换话题，强行猜一句只会造成视觉干扰；',
-  '2. 任务已彻底收尾完结：代码已改完验证通过、Git 已提交或用户刚说完收工确认，没有顺理成章的下一步动作；',
-  '3. 低置信度水词：如果你发现只能编出“好的明白了”、“谢谢”、“还有什么可以优化吗”这种空洞客套话，坚决输出 NONE。',
-  '{{policy_detail_rule}}',
-  '{{/selective_mode}}',
-  '{{accepted_samples_block}}',
-  '{{utterance_examples_block}}',
+  '【核心准则】',
+  '1. {{输出格式要求}}',
+  '2. 角色严禁反转：你是向 AI 提要求或拍板的【用户】，严禁出现助手客服腔或“请详细阐述…”等套话。',
+  '3. 贴合我的说话风格：{{个人风格画像}}',
+  '',
+  '{{#按需克制模式}}',
+  '【宁缺毋滥（无需建议时只输出 NONE）】',
+  '并不是每一轮对话都需要建议！遇到以下任意场景，请直接只输出四个大写字母 NONE：',
+  '1. 纯解释或纯问答已闭环：我刚问了概念、计费或原理问题，助手已完整答完且末尾没有任何待拍板选项；',
+  '2. 任务已彻底收尾：代码已改完验证通过、Git 已提交或我刚说完收工确认，没有顺理成章的下一步动作；',
+  '3. 低价值客套水词：只能勉强编出“好的明白了”、“谢谢”、“还有什么可以优化吗”这类空洞水词时。',
+  '{{模式细分要求}}',
+  '{{/按需克制模式}}',
+  '',
+  '{{动态上下文注入}}',
 ].join('\n');
 
 export function renderPredictorTemplate(templateStr, vars) {
   let out = String(templateStr || DEFAULT_PREDICTOR_SYSTEM_TEMPLATE);
   if (vars.mustGenerate) {
-    out = out.replace(/\{\{#selective_mode\}\}[\s\S]*?\{\{\/selective_mode\}\}/g, '');
+    out = out
+      .replace(/\{\{#按需克制模式\}\}[\s\S]*?\{\{\/按需克制模式\}\}/g, '')
+      .replace(/\{\{#selective_mode\}\}[\s\S]*?\{\{\/selective_mode\}\}/g, '');
   } else {
-    out = out.replace(/\{\{#selective_mode\}\}/g, '').replace(/\{\{\/selective_mode\}\}/g, '');
+    out = out
+      .replace(/\{\{#(?:按需克制模式|selective_mode)\}\}/g, '')
+      .replace(/\{\{\/(?:按需克制模式|selective_mode)\}\}/g, '');
   }
 
+  const combinedDynamicContext = [
+    vars.avoidBlock,
+    vars.customNotesBlock,
+    vars.regenerateBlock,
+    vars.acceptedSamplesBlock,
+    vars.utteranceExamplesBlock,
+  ]
+    .filter(Boolean)
+    .join('\n');
+
   const replacements = {
+    '{{输出格式要求}}': vars.outputRule,
+    '{{个人风格画像}}': vars.styleDirective,
+    '{{模式细分要求}}': vars.policyDetailRule,
+    '{{动态上下文注入}}': combinedDynamicContext,
+    '{{避坑准则}}': vars.avoidBlock,
+    '{{补充口吻偏好}}': vars.customNotesBlock,
+    '{{已采纳正样本}}': vars.acceptedSamplesBlock,
+    '{{近期真实原句}}': vars.utteranceExamplesBlock,
+    // Backward-compatible English aliases
     '{{core_duty}}': vars.coreDuty,
     '{{output_rule}}': vars.outputRule,
     '{{style_directive}}': vars.styleDirective,

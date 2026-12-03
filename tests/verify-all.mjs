@@ -355,7 +355,10 @@ async function testMcpServerAndPanel() {
 
     const studioSnapRes = await rpc(5, 'tools/call', { name: 'gp_open_studio', arguments: {} });
     const snapMeta = studioSnapRes.result.structuredContent?.promptMeta;
-    assert.ok(snapMeta?.defaultPredictorSystem?.includes('{{style_directive}}'), 'Predictor default template missing');
+    assert.ok(
+      snapMeta?.defaultPredictorSystem?.includes('{{个人风格画像}}'),
+      'Predictor default template missing'
+    );
     assert.ok(snapMeta?.defaultProfilerSystem?.includes('"tags"'), 'Profiler default template missing');
 
     const statusRes = await rpc(4, 'tools/call', { name: 'gp_status', arguments: {} });
