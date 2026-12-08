@@ -38,9 +38,9 @@ export const BUILTIN_DISLIKE_RULES = [
   {
     id: 'builtin-pred-1',
     category: 'predictor',
-    text: '未确认前严禁假定手动操作已完成（如不要替我瞎猜“我扫好了”、“我登录好了”、“我配好了”）',
+    text: '环境或复杂前置未就绪时别瞎猜“我全配好了”；若代码已改待提交或仅剩点一下授权即可接力，优先建议提交发版、协助核验或备好“授权好了，帮我实测…”切勿直接闭嘴',
     source: 'builtin',
-    reason: '防虚构状态',
+    reason: '防瞎猜且不误闭嘴',
     enabled: true,
   },
   {
@@ -230,17 +230,22 @@ function normalizeSettingsShape(merged) {
     for (let i = 0; i < rawRules.length; i++) {
       const r = rawRules[i];
       if (!r || typeof r !== 'object') continue;
-      const text = String(r.text || '').replace(/\u00b7/g, '，').trim().slice(0, 160);
+      let text = String(r.text || '').replace(/\u00b7/g, '，').trim().slice(0, 160);
       if (text.length < 2) continue;
       let id = String(r.id || '').trim() || `rule-${i}-${normalizeDislikeKey(text).slice(0, 14)}`;
       if (seenIds.has(id)) id = `${id}-${i}`;
       seenIds.add(id);
+      let reason = String(r.reason || '').replace(/\u00b7/g, '，').trim().slice(0, 48);
+      if (id === 'builtin-pred-1' && r.source === 'builtin' && text.startsWith('未确认前严禁假定手动操作已完成')) {
+        text = BUILTIN_DISLIKE_RULES[0].text;
+        reason = BUILTIN_DISLIKE_RULES[0].reason;
+      }
       cleaned.push({
         id,
         category: r.category === 'agent' ? 'agent' : 'predictor',
         text,
         source: ['builtin', 'ai', 'manual'].includes(r.source) ? r.source : 'manual',
-        reason: String(r.reason || '').replace(/\u00b7/g, '，').trim().slice(0, 48),
+        reason,
         enabled: r.enabled !== false,
       });
     }

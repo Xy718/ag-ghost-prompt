@@ -1502,8 +1502,8 @@ export function buildSharedControllerScript() {
         predRules.length > 0
           ? [
               mustGenerate
-                ? '【我不喜欢的预测方式（手动生成时严禁触犯以下瞎猜行为）】'
-                : '【我不喜欢的建议时机与预测禁区（命中任意情况请直接输出 NONE 或严格规避）】',
+                ? '【我不喜欢的预测方式（手动生成时严禁触犯以下瞎猜写法）】'
+                : '【我不喜欢的预测方式与规避项（遇到以下情况请避开讨厌的写法、改换更合适的推进切入点，切勿因此一刀切闭嘴输出 NONE）】',
               ...predRules.map((r) => `- ${r.text}`),
             ].join('\n')
           : '';

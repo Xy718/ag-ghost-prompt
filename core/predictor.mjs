@@ -4,7 +4,7 @@
  * - Supports smart selective suppression ('smart' / 'strict' / 'always') so low-value/closed turns stay quiet
  */
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import {
   callConversationRpc,
   generateViaLanguageServer,
@@ -60,10 +60,11 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
       if (nl !== -1) raw = raw.slice(nl + 1);
     }
 
-    // Group into paired turns: [{ stepIndex, userText, assistantReply }]
+    // Group into paired turns: [{ stepIndex, userText, assistantReply, editedFiles, gitCommitted }]
     const turns = [];
     let currentTurn = null;
     let lastStepIndex = 0;
+    const uncommittedFilesSet = new Set();
 
     for (const line of raw.split('\n')) {
       const trimmed = line.trim();
@@ -82,6 +83,8 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
             stepIndex: entry.step_index ?? 0,
             userText: text,
             assistantReply: '',
+            editedFiles: [],
+            gitCommitted: false,
           };
         } else if (entry.type === 'PLANNER_RESPONSE') {
           const resp = String(entry.response || entry.content || '').trim();
@@ -94,8 +97,34 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
                 stepIndex: entry.step_index ?? 0,
                 userText: '',
                 assistantReply: cleanResp,
+                editedFiles: [],
+                gitCommitted: false,
               };
             }
+          }
+        } else if (entry.type === 'GENERIC' || entry.type === 'SYSTEM_MESSAGE') {
+          const c = String(entry.content || '');
+          if (!c) continue;
+          const editRe = /(?:Made \d+ replacements?|Applied \d+ edits[^\n]*?) in ([^\s(\n]+)/g;
+          let em;
+          while ((em = editRe.exec(c)) !== null) {
+            const fullPath = em[1] || '';
+            if (fullPath.includes('/.gemini/antigravity/brain/')) continue;
+            const bname = basename(fullPath);
+            if (bname) {
+              uncommittedFilesSet.add(bname);
+              if (currentTurn && !currentTurn.editedFiles.includes(bname)) {
+                currentTurn.editedFiles.push(bname);
+              }
+            }
+          }
+          if (
+            /\[[\w./-]+\s+[0-9a-f]{7,12}\]\s+\S/.test(c) ||
+            /\d+\s+files?\s+changed,\s+\d+\s+insertions?/.test(c) ||
+            /To (?:https:\/\/|git@)\S+[\s\S]{0,160}->\s*[\w./-]+/.test(c)
+          ) {
+            uncommittedFilesSet.clear();
+            if (currentTurn) currentTurn.gitCommitted = true;
           }
         }
       } catch {}
@@ -106,6 +135,8 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
     const selectedTurns = turns.slice(-limitTurns);
     const latestTurn = selectedTurns[selectedTurns.length - 1];
     const latestAssistantReply = latestTurn.assistantReply || '';
+    const uncommittedFiles = Array.from(uncommittedFilesSet).slice(0, 8);
+    const latestEditedFiles = Array.isArray(latestTurn.editedFiles) ? latestTurn.editedFiles.slice(0, 8) : [];
 
     let compactAssistant = latestAssistantReply;
     if (compactAssistant.length > 820) {
@@ -120,9 +151,15 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
       /[?？]/.test(tailSlice) ||
       /(?:确认|选择|告诉我|是否|需要我|要不要|方案\s*[AB12]|1\.\s+.*2\.\s+)/s.test(tailSlice);
 
+    const mentionsManualHandoff =
+      /(?:点击|点一下|扫码|登录授权|交互登录|处理完|完成后|回我一句|在.*窗口里)/.test(tailSlice);
+
     const hasActionableFollowupCue =
       asksChoiceOrConfirm ||
-      /(?:Cmd\s*\+\s*R|重启|运行|执行|验证|测试|报错|失败|下一步|待确认|你可以|试试)/i.test(tailSlice);
+      mentionsManualHandoff ||
+      uncommittedFiles.length > 0 ||
+      latestEditedFiles.length > 0 ||
+      /(?:Cmd\s*\+\s*R|重启|运行|执行|验证|测试|报错|失败|下一步|待确认|你可以|试试|建议)/.test(tailSlice);
 
     const conversationArc = selectedTurns.map((t, idx) => {
       const isLast = idx === selectedTurns.length - 1;
@@ -150,6 +187,10 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
       conversationArc,
       latestAssistantReply: compactAssistant,
       asksChoiceOrConfirm,
+      mentionsManualHandoff,
+      uncommittedFiles,
+      latestEditedFiles,
+      latestGitCommitted: Boolean(latestTurn.gitCommitted),
       hasActionableFollowupCue,
     };
   } catch {
@@ -219,11 +260,11 @@ export const DEFAULT_PREDICTOR_SYSTEM_TEMPLATE = [
   '{{AI执行避坑清单}}',
   '',
   '{{#按需克制模式}}',
-  '【宁缺毋滥门控（无需建议时只输出 NONE）】',
-  '并不是每一轮对话都需要建议！除上方预测禁区外，遇到以下场景也请直接只输出四个大写字母 NONE：',
-  '1. 纯解释或纯问答已闭环：刚问完概念、原理或状态，助手已完整答完且末尾没有任何待拍板选项；',
-  '2. 任务已彻底收尾：改动已验证通过、Git 已提交或刚完成收工确认，没有顺理成章的下一步动作；',
-  '3. 低价值客套水词：只能勉强编出“好的明白了”、“谢谢”、“还有什么可以优化吗”这类空话时。',
+  '【何时静默输出 NONE（仅限真正的纯闭环回合）】',
+  '只有在以下确实不需要下一步指令的场景，才只输出四个大写字母 NONE：',
+  '1. 纯知识问答或状态查询已答透：只是问概念、原理或“提交了吗”等单点确认，助手已完整答完且无任何未提交代码或待验证链路；',
+  '2. 完整交付闭环已彻底收工：不仅改动已验证，连 Git 提交、推送或发版也全部执行完毕（或纯一次性管理操作已办妥），没有任何未提交文件、待实测功能或后续动作；',
+  '3. 低价值客套水词：除了“好的明白了”、“谢谢”、“还有什么可以优化吗”之外想不出任何具体实质动作时。',
   '{{模式细分要求}}',
   '{{/按需克制模式}}',
   '',
@@ -312,8 +353,8 @@ export function buildPredictionPrompts({
     predRules.length > 0
       ? [
           mustGenerate
-            ? '【我不喜欢的预测方式（手动生成时严禁触犯以下瞎猜行为，改从核实疑点或具体推进角度出词）】'
-            : '【我不喜欢的建议时机与预测禁区（命中以下任意情况请直接输出 NONE 或严格规避）】',
+            ? '【我不喜欢的预测方式（手动生成时严禁触犯以下瞎猜写法，改从代码提交、核实疑点或具体推进角度出词）】'
+            : '【我不喜欢的预测方式与规避项（遇到以下情况请避开讨厌的写法、改换更合适的推进切入点，切勿因此一刀切闭嘴输出 NONE）】',
           ...predRules.map((r) => `- ${r.text}`),
         ].join('\n')
       : '';
@@ -329,13 +370,20 @@ export function buildPredictionPrompts({
   const policyDetailRule =
     triggerPolicy === 'strict'
       ? '4. 当前为【仅强意图模式】：只有当助手明确抛出了问题或选项待拍板，或有极其明确的紧接验收动作时才输出建议，其余一律输出 NONE。'
-      : '4. 只有当助手抛出了确认项或选项待拍板，或任务正处于推进中途（如方案刚定待开发、代码刚改完待测试验收、发现疑点待追问）时，才输出高价值建议！';
+      : '4. 反之，只要当前存在【已修改代码文件但尚未 Git 提交或发版】、【修完 Bug 待端到端实测】、【助手提示点一下授权/按钮即可接力继续】或【待拍板方案】，都属于高价值出词时机！若末尾提到需我点一下授权或弹窗：优先转向无需假定已完成的下一步（如提交发版已改文件、检查隐私或让 AI 协助核验）；若确实只差我点一下授权才能继续，也可给一句“授权好了，帮我实测下…”方便我点完回来直接按快捷键发送。';
 
-  const intentHint = turnContext.asksChoiceOrConfirm
-    ? '助手在回复末尾提出了待确认项或选项。若属于开放式复杂多选题或需要我提供未知业务参数，请按禁区输出 NONE；若是清晰的方案拍板或执行确认，请站在“我”的视角给出干脆明确的指令（若涉及上方反感的 AI 毛病场景可顺带叮嘱一句）。'
-    : mustGenerate
-      ? '当前为用户主动点击手动生成（或开启了每轮必出模式），严禁输出 NONE！即使上一轮刚收尾，也请结合最近多轮脉络，站在“我”的视角给出有实质价值的一步后续提示词（如验证关键边界、排查潜在隐患或推进下一步动作；严禁输出空洞的“好的明白了”）。'
-      : '请先对照【预测禁区】与【宁缺毋滥门控】判断当前回合是否值得出词：若不该出或拿不准，直接输出 NONE；若有高置信度的推进或核验指令，直接输出那 1 句话。';
+  const uncommitted = Array.isArray(turnContext.uncommittedFiles) ? turnContext.uncommittedFiles : [];
+  const hasDirtyEdits = uncommitted.length > 0;
+
+  const intentHint = mustGenerate
+    ? '当前为用户主动点击手动生成（或开启了每轮必出模式），严禁输出 NONE！即使上一轮刚收尾，也请结合最近多轮脉络，站在“我”的视角给出有实质价值的一步后续提示词（如验证关键边界、排查潜在隐患或推进下一步动作；严禁输出空洞的“好的明白了”）。'
+    : turnContext.asksChoiceOrConfirm
+      ? '助手在回复末尾提出了待确认项或选项。若属于开放式复杂多选题或需要我提供未知业务参数，请输出 NONE；若是清晰的方案拍板或执行确认，请站在“我”的视角给出干脆明确的指令（若涉及上方反感的 AI 毛病场景可顺带叮嘱一句）。'
+      : hasDirtyEdits
+        ? `注意：本轮会话存在尚未提交 Git 的代码文件改动（${uncommitted.join(', ')}），任务尚未最终交付闭环！请结合上下文给出最顺理成章的下一步提示词（例如提交并发版、做隐私检查、或接力实测完整调用链路），不要误判为已收尾输出 NONE。`
+        : turnContext.mentionsManualHandoff
+          ? '助手在末尾提示了一个轻量交互动作（如点击授权或确认弹窗）以接力后续流程。请优先建议让 AI 协助核验或备好一句顺手的“弄好了，继续帮我实测…”接力提示词，方便用户操作完直接一键发送。'
+          : '请判断当前回合是否属于真正的纯闭环（如纯知识问答已答完，或代码已提交推送彻底收工）：若是纯闭环才输出 NONE；若仍有顺理成章的核验、提交或推进动作，直接输出那 1 句话。';
 
   const coreDuty = mustGenerate
     ? '核心职责：站在【用户本人】第一人称视角，结合当前对话脉络与反感清单，输出最有价值的那 1 句下一步提示词。'
@@ -369,6 +417,13 @@ export function buildPredictionPrompts({
       if (item.isLast) {
         if (item.user) arcLines.push(`[第 ${idxLabel} 轮 - 我刚刚发的消息]: ${item.user}`);
         arcLines.push(`[第 ${idxLabel} 轮 - 助手刚刚结束的回复]:\n${item.assistant || '（已完成任务）'}`);
+        if (hasDirtyEdits) {
+          arcLines.push(
+            `[当前工程状态]: 已修改 ${uncommitted.length} 个代码文件（${uncommitted.join(', ')}），当前尚未执行 Git 提交或发版。`
+          );
+        } else if (turnContext.latestGitCommitted) {
+          arcLines.push('[当前工程状态]: 本轮已执行完 Git 提交或推送。');
+        }
       } else {
         if (item.user) arcLines.push(`[第 ${idxLabel} 轮 - 我]: ${item.user}`);
         if (item.assistantBrief) arcLines.push(`[第 ${idxLabel} 轮 - 助手摘要]: ${item.assistantBrief}`);

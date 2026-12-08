@@ -248,6 +248,33 @@ async function testStyleProfilerAndLivePrediction() {
 
     const ctxCustom12 = readRecentTurnContext(fakeJsonl, 12);
     assert.equal(ctxCustom12.turnCountIncluded, 12, 'Custom historyCount=12 must extract 12 recent turns');
+
+    // Verify uncommitted code file edit tracking & git commit clearing
+    const editJsonl = join(tmpDir, 'edit-track.jsonl');
+    writeFileSync(
+      editJsonl,
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 1, content: '<USER_REQUEST>安装失败啊</USER_REQUEST>' }),
+        JSON.stringify({ type: 'GENERIC', step_index: 2, content: 'Applied 2 edits (2 replacements) in /tmp/demo/config.py (+40/-3 lines).' }),
+        JSON.stringify({ type: 'GENERIC', step_index: 3, content: 'Made 1 replacement in /tmp/demo/MenuBar.swift starting at line 10.' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 4, response: '已修复代理端口同步，建议点击终端按钮完成一次登录授权。' }),
+      ].join('\n') + '\n',
+      'utf-8'
+    );
+    const dirtyCtx = readRecentTurnContext(editJsonl, 5);
+    assert.deepEqual(dirtyCtx.uncommittedFiles, ['config.py', 'MenuBar.swift']);
+    assert.equal(dirtyCtx.mentionsManualHandoff, true);
+
+    writeFileSync(
+      editJsonl,
+      readFileSync(editJsonl, 'utf-8') +
+        JSON.stringify({ type: 'GENERIC', step_index: 5, content: '[main a1b2c3d] fix: sync proxy\n 2 files changed, 40 insertions(+), 3 deletions(-)' }) +
+        '\n',
+      'utf-8'
+    );
+    const committedCtx = readRecentTurnContext(editJsonl, 5);
+    assert.deepEqual(committedCtx.uncommittedFiles, [], 'Git commit must clear uncommitted file list');
+    assert.equal(committedCtx.latestGitCommitted, true);
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
