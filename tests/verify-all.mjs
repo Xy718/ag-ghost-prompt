@@ -564,10 +564,15 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   };
 
   let simNow = 1000000;
+  let simOnline = true;
   const FakeDate = { now: () => simNow };
+  const winListeners = {};
 
   const ctx = {
     Date: FakeDate,
+    navigator: {
+      get onLine() { return simOnline; },
+    },
     window: null,
     document: {
       head: makeFakeEl('head'),
@@ -614,7 +619,8 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   };
   ctx.window = {
     ...ctx,
-    addEventListener() {},
+    addEventListener(type, fn) { winListeners[type] = fn; },
+    removeEventListener() {},
     getSelection: () => null,
     matchMedia: () => ({ matches: false }),
   };
@@ -622,7 +628,39 @@ async function testBridgeScriptsCompileAndKeySimulation() {
   vm.runInNewContext(ghostCode, ctx);
   assert.equal(typeof ctx.window.__agGpPushState, 'function');
 
-  // 0) When NO GP is ready (e.g. skipped turn or idle), inline placeholder suffix "，✨ 生成建议" MUST render directly after native placeholder!
+  // 0a) Brand-new conversation with 0 history turns (contextReady=false, no prediction): MUST fallback to pure native placeholder!
+  ctx.window.__agGpPushState({
+    enabled: true,
+    settings: { enterBehavior: 'materialize', enableEnter: true },
+    predictions: {},
+    contextReady: { '11111111-2222-4333-8444-555555555555': false },
+  });
+  assert.equal(fakeBox.getAttribute('data-ag-gp-inline'), null, 'Brand-new 0-turn chat must NOT show inline wand');
+  assert.equal(fakeShadowEls['ph-wrap'].hidden, true);
+
+  // 0b) Offline state (navigator.onLine === false): MUST withdraw inline wand so hover never pops a floating button!
+  simOnline = false;
+  ctx.window.__agGpPushState({
+    enabled: true,
+    settings: { enterBehavior: 'materialize', enableEnter: true },
+    predictions: {
+      '11111111-2222-4333-8444-555555555555': {
+        stepIndex: 11,
+        status: 'skipped',
+        suggestion: '',
+      },
+    },
+    contextReady: { '11111111-2222-4333-8444-555555555555': true },
+  });
+  assert.equal(fakeBox.getAttribute('data-ag-gp-inline'), null, 'Offline state must fallback to pure native placeholder');
+  assert.equal(fakeShadowEls['ph-wrap'].hidden, true);
+
+  // Reconnecting online immediately restores inline placeholder suffix "，✨ 生成建议"
+  simOnline = true;
+  if (winListeners.online) winListeners.online();
+  while (pendingTimers.length > 0) pendingTimers.shift()();
+
+  // 0c) When online and history exists (e.g. skipped turn or idle), inline placeholder suffix "，✨ 生成建议" MUST render!
   ctx.window.__agGpPushState({
     enabled: true,
     settings: { enterBehavior: 'materialize', enableEnter: true },

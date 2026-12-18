@@ -22,7 +22,17 @@
       enableEnter: true,
     },
     predictions: {},
+    contextReady: {},
   };
+
+  function isBrowserOnline() {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return false;
+      }
+    } catch {}
+    return true;
+  }
 
   // Track mounted composer instances keyed by [data-testid="agent-input-box"] element
   const composers = new Map();
@@ -66,22 +76,6 @@
       el.getClientRects().length > 0 &&
       getComputedStyle(el).visibility !== 'hidden'
     );
-  }
-
-  function detectDarkTheme(refEl) {
-    const html = document.documentElement;
-    if (html.classList.contains('dark')) return true;
-    if (html.classList.contains('light')) return false;
-    for (const el of [refEl, document.body, html].filter(Boolean)) {
-      const bg = getComputedStyle(el).backgroundColor;
-      const m = bg && bg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-      if (!m) continue;
-      const alpha = m[4] === undefined ? 1 : Number(m[4]);
-      if (alpha === 0) continue;
-      const lum = (0.2126 * Number(m[1]) + 0.7152 * Number(m[2]) + 0.0722 * Number(m[3])) / 255;
-      return lum < 0.5;
-    }
-    return window.matchMedia?.('(prefers-color-scheme: dark)')?.matches ?? false;
   }
 
   function resolveConversationId(box) {
@@ -268,7 +262,7 @@
           text-overflow: ellipsis;
           white-space: nowrap;
           pointer-events: none;
-          color: var(--gp-placeholder-fg, rgba(120, 128, 142, 0.72));
+          color: color-mix(in srgb, var(--foreground, currentColor) 58%, transparent);
         }
         .ph-wrap {
           display: inline-flex;
@@ -276,7 +270,7 @@
           min-width: 0;
           max-width: 100%;
           pointer-events: none;
-          color: var(--gp-native-ph-fg, var(--gp-placeholder-fg, rgba(120, 128, 142, 0.72)));
+          color: color-mix(in srgb, var(--foreground, currentColor) 58%, transparent);
         }
         .ph-wrap[hidden], .ghost-text[hidden] {
           display: none !important;
@@ -326,20 +320,20 @@
           transition: opacity 140ms var(--ease-cubic-out, cubic-bezier(0.23, 1, 0.32, 1));
         }
         .inline-wand:hover {
-          color: var(--gp-wand-hover-fg, rgba(24, 27, 34, 0.72));
-          background: var(--gp-wand-hover-bg, rgba(10, 10, 12, 0.052));
-          box-shadow: var(--gp-wand-hover-rim, inset 0 0 0 0.5px rgba(10, 10, 12, 0.065));
+          color: color-mix(in srgb, var(--foreground, currentColor) 76%, transparent);
+          background: color-mix(in srgb, var(--foreground, currentColor) 6%, transparent);
+          box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--foreground, currentColor) 9.5%, transparent);
         }
         .inline-wand:hover .star-ico {
           opacity: 1;
         }
         .inline-wand:active {
-          background: var(--gp-wand-active-bg, rgba(10, 10, 12, 0.085));
+          background: color-mix(in srgb, var(--foreground, currentColor) 10%, transparent);
         }
         .inline-wand[data-generating="true"] {
-          color: var(--gp-wand-gen-fg, rgba(24, 27, 34, 0.62));
-          background: var(--gp-wand-gen-bg, rgba(10, 10, 12, 0.038));
-          box-shadow: var(--gp-wand-hover-rim, inset 0 0 0 0.5px rgba(10, 10, 12, 0.055));
+          color: color-mix(in srgb, var(--foreground, currentColor) 66%, transparent);
+          background: color-mix(in srgb, var(--foreground, currentColor) 4.5%, transparent);
+          box-shadow: inset 0 0 0 0.5px color-mix(in srgb, var(--foreground, currentColor) 7.5%, transparent);
           pointer-events: none;
           cursor: default;
         }
@@ -384,7 +378,7 @@
     inlineWandBtn.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (!inst.conversationId) return;
+      if (!inst.conversationId || !isBrowserOnline()) return;
       for (const k of Array.from(localDismissedKeys)) {
         if (k.startsWith(`${inst.conversationId}:`)) {
           localDismissedKeys.delete(k);
@@ -581,82 +575,8 @@
       lineEl.style.right = ecs.paddingRight || '8px';
       lineEl.style.minHeight = cs.lineHeight || '22px';
     }
-
-    const dark = detectDarkTheme(box);
-    const defaultPhFg = dark ? 'rgba(226, 232, 240, 0.44)' : 'rgba(24, 27, 34, 0.43)';
-
-    if (nativePh && !box.hasAttribute('data-ag-gp-inline') && !box.hasAttribute('data-ag-gp-showing')) {
-      const op = parseFloat(cs.opacity ?? '1');
-      if (cs.color && Number.isFinite(op) && op > 0.05) {
-        inst.nativePhSample = { color: cs.color, opacity: op };
-      }
-    }
-
-    let resolvedPhFg = defaultPhFg;
-    if (inst.nativePhSample?.color) {
-      const m = inst.nativePhSample.color.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
-      if (m) {
-        const r = Number(m[1]);
-        const g = Number(m[2]);
-        const b = Number(m[3]);
-        const baseA = m[4] === undefined ? 1 : Number(m[4]);
-        const effA = Math.min(1, Math.max(0.18, baseA * inst.nativePhSample.opacity));
-        const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-        // Guard against un-dimmed foreground fallback (e.g. opaque bright white in dark mode)
-        const looksUndimmed = effA > 0.82 && ((dark && lum > 0.72) || (!dark && lum < 0.28));
-        if (!looksUndimmed) {
-          resolvedPhFg = `rgba(${r}, ${g}, ${b}, ${+effA.toFixed(3)})`;
-        }
-      }
-    }
-
-    inst.ghostHost.style.setProperty('--gp-placeholder-fg', resolvedPhFg);
-    inst.ghostHost.style.setProperty('--gp-native-ph-fg', resolvedPhFg);
-    if (dark) {
-      inst.ghostHost.style.setProperty(
-        '--gp-wand-hover-fg',
-        'color-mix(in srgb, var(--foreground, #e5e7eb) 80%, transparent)'
-      );
-      inst.ghostHost.style.setProperty(
-        '--gp-wand-hover-bg',
-        'color-mix(in srgb, var(--foreground, #ffffff) 7.5%, transparent)'
-      );
-      inst.ghostHost.style.setProperty('--gp-wand-hover-rim', 'inset 0 0 0 0.5px rgba(255, 255, 255, 0.085)');
-      inst.ghostHost.style.setProperty(
-        '--gp-wand-active-bg',
-        'color-mix(in srgb, var(--foreground, #ffffff) 11.5%, transparent)'
-      );
-      inst.ghostHost.style.setProperty(
-        '--gp-wand-gen-fg',
-        'color-mix(in srgb, var(--foreground, #e5e7eb) 66%, transparent)'
-      );
-      inst.ghostHost.style.setProperty(
-        '--gp-wand-gen-bg',
-        'color-mix(in srgb, var(--foreground, #ffffff) 5%, transparent)'
-      );
-    } else {
-      inst.ghostHost.style.setProperty(
-        '--gp-wand-hover-fg',
-        'color-mix(in srgb, var(--foreground, #18181b) 72%, transparent)'
-      );
-      inst.ghostHost.style.setProperty(
-        '--gp-wand-hover-bg',
-        'color-mix(in srgb, var(--foreground, #0a0a0c) 5.5%, transparent)'
-      );
-      inst.ghostHost.style.setProperty('--gp-wand-hover-rim', 'inset 0 0 0 0.5px rgba(10, 10, 12, 0.065)');
-      inst.ghostHost.style.setProperty(
-        '--gp-wand-active-bg',
-        'color-mix(in srgb, var(--foreground, #0a0a0c) 8.8%, transparent)'
-      );
-      inst.ghostHost.style.setProperty(
-        '--gp-wand-gen-fg',
-        'color-mix(in srgb, var(--foreground, #18181b) 62%, transparent)'
-      );
-      inst.ghostHost.style.setProperty(
-        '--gp-wand-gen-bg',
-        'color-mix(in srgb, var(--foreground, #0a0a0c) 3.8%, transparent)'
-      );
-    }
+    // Inherit live foreground color so Shadow DOM `currentColor` fallback stays synced even if --foreground is unset
+    inst.ghostHost.style.color = getComputedStyle(editorEl).color || '';
   }
 
   function ensureMounts(inst) {
@@ -689,11 +609,16 @@
     inst.wasRunning = running;
 
     const now = Date.now();
+    const online = isBrowserOnline();
+    if (!online && inst.manualGeneratingUntil > 0) {
+      inst.manualGeneratingUntil = 0;
+    }
     if (pred && pred.status !== 'generating' && (pred.updatedAt || 0) >= inst.manualRequestedSince && inst.manualRequestedSince > 0) {
       inst.manualGeneratingUntil = 0;
     }
     const isManualGen = Boolean(
       enabled &&
+      online &&
       inst.manualGeneratingUntil > now &&
       (!pred || pred.status === 'generating' || (pred.updatedAt || 0) < inst.manualRequestedSince)
     );
@@ -728,12 +653,18 @@
 
     const nativePh = inst.box.querySelector('[data-lexical-placeholder="true"]');
     const rawPhText = (nativePh?.textContent || '').trim();
+    const hasConversationHistory = Boolean(
+      pred || !bridgeState.contextReady || bridgeState.contextReady[convId] !== false
+    );
     const canDisplayInlineTrigger = Boolean(
       canOverlay &&
       !canDisplayGhost &&
+      online &&
       convId &&
+      hasConversationHistory &&
       nativePh &&
-      rawPhText.length > 0
+      rawPhText.length > 0 &&
+      nativePh.getBoundingClientRect().width > 0
     );
 
     const lineEl = inst.ghostShadow.getElementById('line');
@@ -833,6 +764,10 @@
         ...bridgeState.predictions,
         ...(nextState.predictions || {}),
       },
+      contextReady: {
+        ...bridgeState.contextReady,
+        ...(nextState.contextReady || {}),
+      },
     };
     syncAllComposers();
   };
@@ -864,11 +799,13 @@
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ['data-cascade-id', 'data-testid', 'aria-expanded', 'hidden', 'class'],
+    attributeFilter: ['data-cascade-id', 'data-testid', 'aria-expanded', 'hidden', 'class', 'style'],
   });
 
   window.addEventListener('resize', scheduleSync);
   window.addEventListener('popstate', scheduleSync);
+  window.addEventListener('online', scheduleSync);
+  window.addEventListener('offline', scheduleSync);
   document.addEventListener('focusin', scheduleSync);
   const pollTimer = setInterval(syncAllComposers, 1100);
 
@@ -877,6 +814,8 @@
     clearInterval(pollTimer);
     window.removeEventListener('resize', scheduleSync);
     window.removeEventListener('popstate', scheduleSync);
+    window.removeEventListener('online', scheduleSync);
+    window.removeEventListener('offline', scheduleSync);
     document.removeEventListener('focusin', scheduleSync);
     for (const inst of composers.values()) {
       inst.cleanup();

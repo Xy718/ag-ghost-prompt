@@ -491,6 +491,14 @@ export async function generatePredictionForConversation({
   const turnContext =
     mockTurnContext || readRecentTurnContext(resolvedTranscript, settings.contextHistoryCount || 10);
   if (!turnContext) {
+    if (force && id !== 'sandbox-preview-00000000') {
+      savePrediction(id, {
+        stepIndex: 0,
+        status: 'empty',
+        reason: 'empty_transcript_context',
+        suggestion: '',
+      });
+    }
     return { ok: false, reason: 'empty_transcript_context' };
   }
 

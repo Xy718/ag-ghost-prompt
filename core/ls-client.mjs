@@ -4,15 +4,20 @@
  * and calls stateless GetModelResponse with zero external configuration required.
  */
 import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import { join } from 'node:path';
 import {
+  HOME_DIR,
   LS_ENDPOINT_PATH,
   LS_VERIFIED_ENDPOINT_PATH,
   MODELS_CACHE_PATH,
   readJsonSafe,
   writeJsonAtomic,
 } from './state-store.mjs';
+
+const DAEMON_DIR = join(HOME_DIR, '.gemini', 'antigravity', 'daemon');
 
 const httpAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
 const httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 4, rejectUnauthorized: false });
@@ -125,6 +130,44 @@ function discoverFromProcessTable() {
   return candidates;
 }
 
+function discoverFromDaemonDir() {
+  const candidates = [];
+  try {
+    if (!existsSync(DAEMON_DIR)) return candidates;
+    const files = readdirSync(DAEMON_DIR)
+      .filter((f) => f.endsWith('.json'))
+      .map((f) => {
+        const full = join(DAEMON_DIR, f);
+        try {
+          return { full, mtime: statSync(full).mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => b.mtime - a.mtime);
+
+    for (const item of files) {
+      const info = readJsonSafe(item.full, null);
+      if (!info || !info.csrfToken) continue;
+      if (info.pid) {
+        try {
+          process.kill(Number(info.pid), 0);
+        } catch {
+          continue;
+        }
+      }
+      if (info.httpsPort) {
+        candidates.push({ port: Number(info.httpsPort), csrf: String(info.csrfToken), protocol: 'https' });
+      }
+      if (info.httpPort) {
+        candidates.push({ port: Number(info.httpPort), csrf: String(info.csrfToken), protocol: 'http' });
+      }
+    }
+  } catch {}
+  return candidates;
+}
+
 export async function resolveLsEndpoint() {
   // 1. Environment variables (present inside Antigravity shell)
   const envAddr = process.env.ANTIGRAVITY_LS_ADDRESS || '';
@@ -174,7 +217,17 @@ export async function resolveLsEndpoint() {
     if (ok) return ok;
   }
 
-  // 5. Process scan fallback (ps + lsof)
+  // 5. Antigravity 2.41.3+ official daemon discovery files (~/.gemini/antigravity/daemon/hub_*.json)
+  const daemonCandidates = discoverFromDaemonDir();
+  for (const cand of daemonCandidates) {
+    const ok = await probeEndpointCandidate(cand.port, cand.csrf, cand.protocol || 'https');
+    if (ok) {
+      writeJsonAtomic(LS_VERIFIED_ENDPOINT_PATH, ok, 0o600);
+      return ok;
+    }
+  }
+
+  // 6. Legacy process scan fallback (ps + lsof)
   const procCandidates = discoverFromProcessTable();
   for (const cand of procCandidates) {
     const ok = await probeEndpointCandidate(cand.port, cand.csrf, 'https');

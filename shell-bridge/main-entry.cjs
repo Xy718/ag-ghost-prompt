@@ -25,6 +25,7 @@ const PLUGIN_DIR = path.join(HOME, '.gemini', 'config', 'plugins', PLUGIN_NAME);
 const PLUGIN_MANIFEST = path.join(PLUGIN_DIR, 'plugin.json');
 const USER_CONFIG = path.join(HOME, '.gemini', 'config', 'config.json');
 const DATA_DIR = path.join(HOME, '.gemini', 'config', 'plugin-data', PLUGIN_NAME);
+const BRAIN_DIR = path.join(HOME, '.gemini', 'antigravity', 'brain');
 const PREDICTIONS_DIR = path.join(DATA_DIR, 'predictions');
 const SETTINGS_PATH = path.join(DATA_DIR, 'settings.json');
 const LS_ENDPOINT_PATH = path.join(DATA_DIR, 'ls-endpoint.json');
@@ -149,10 +150,17 @@ function setupBridge() {
     }
 
     const predictions = {};
+    const contextReady = {};
     if (hostEnabled && settings.enabled !== false) {
       for (const cid of watchedConvs) {
         const p = readJsonSafe(path.join(PREDICTIONS_DIR, `${cid}.json`), null);
         if (p) predictions[cid] = p;
+        try {
+          const tf = path.join(BRAIN_DIR, cid, '.system_generated', 'logs', 'transcript.jsonl');
+          contextReady[cid] = Boolean(p || (fs.existsSync(tf) && fs.statSync(tf).size > 0));
+        } catch {
+          contextReady[cid] = Boolean(p);
+        }
       }
       // Also load up to 12 most recent prediction files so fresh tabs find them immediately
       try {
@@ -163,6 +171,7 @@ function setupBridge() {
             const p = readJsonSafe(path.join(PREDICTIONS_DIR, f), null);
             if (p) predictions[cid] = p;
           }
+          if (predictions[cid]) contextReady[cid] = true;
         }
       } catch {}
     }
@@ -171,6 +180,7 @@ function setupBridge() {
       enabled: Boolean(hostEnabled && settings.enabled !== false),
       settings,
       predictions,
+      contextReady,
     };
   }
 
@@ -302,8 +312,26 @@ function setupBridge() {
       fs.watch(PREDICTIONS_DIR, schedulePush).unref?.();
     } catch {}
 
+    let lastGhostMtime = 0;
+    try {
+      if (fs.existsSync(GHOST_JS_PATH)) lastGhostMtime = fs.statSync(GHOST_JS_PATH).mtimeMs;
+    } catch {}
+
     setInterval(() => {
       trySyncHostLsEndpoint();
+      try {
+        if (fs.existsSync(GHOST_JS_PATH)) {
+          const mt = fs.statSync(GHOST_JS_PATH).mtimeMs;
+          if (lastGhostMtime > 0 && mt > lastGhostMtime) {
+            lastGhostMtime = mt;
+            for (const wc of Array.from(trackedWcs)) {
+              if (!wc.isDestroyed()) injectWc(wc);
+            }
+          } else {
+            lastGhostMtime = mt;
+          }
+        }
+      } catch {}
       broadcastAll(false);
     }, 1200).unref();
   });
