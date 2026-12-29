@@ -3,8 +3,9 @@
  * - Feeds configurable recent X turns (default 10) so full session arc & constraints stay intact
  * - Supports smart selective suppression ('smart' / 'strict' / 'always') so low-value/closed turns stay quiet
  */
-import { existsSync, readFileSync, statSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import {
   callConversationRpc,
   generateViaLanguageServer,
@@ -12,6 +13,7 @@ import {
 } from './ls-client.mjs';
 import {
   BRAIN_DIR,
+  HOME_DIR,
   getPrediction,
   getSettings,
   getStats,
@@ -43,6 +45,93 @@ export function resolveTranscriptPath(conversationId, explicitPath = '') {
   return existsSync(candidate) ? candidate : '';
 }
 
+const MAX_UNCOMMITTED_TURN_AGE = 3;
+
+function safeRealpath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+function findGitRoot(startDir, cacheMap) {
+  let dir = safeRealpath(startDir);
+  const homeReal = safeRealpath(HOME_DIR);
+  const visited = [];
+  let found = null;
+  for (let depth = 0; depth < 12; depth++) {
+    if (!dir || dir === '/' || dir === homeReal) break;
+    if (cacheMap.has(dir)) {
+      found = cacheMap.get(dir);
+      break;
+    }
+    visited.push(dir);
+    if (existsSync(join(dir, '.git'))) {
+      found = dir;
+      break;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  for (const v of visited) {
+    cacheMap.set(v, found);
+  }
+  return found;
+}
+
+function resolveActiveUncommittedFiles(editedFileMap, activeTurnIdx) {
+  if (!editedFileMap || editedFileMap.size === 0) return [];
+  const gitRootCache = new Map();
+  const byRepo = new Map();
+  const resultBasenames = new Set();
+
+  for (const item of editedFileMap.values()) {
+    if (activeTurnIdx - item.turnIdx > MAX_UNCOMMITTED_TURN_AGE) continue;
+    const dir = dirname(item.fullPath);
+    if (existsSync(dir)) {
+      const gitRoot = findGitRoot(dir, gitRootCache);
+      if (!gitRoot) continue; // Local non-Git folder (e.g. ~/.agents/skills/*) -> never nag to git commit
+      if (!byRepo.has(gitRoot)) byRepo.set(gitRoot, []);
+      const realFull = existsSync(item.fullPath)
+        ? safeRealpath(item.fullPath)
+        : join(safeRealpath(dir), item.basename);
+      byRepo.get(gitRoot).push({
+        ...item,
+        relPath: relative(gitRoot, realFull) || item.basename,
+      });
+    } else {
+      // Non-local / remote SSH / synthetic fixture path -> rely on transcript commit tracking + 3-turn decay
+      resultBasenames.add(item.basename);
+    }
+  }
+
+  for (const [gitRoot, items] of byRepo.entries()) {
+    try {
+      const out = execFileSync(
+        'git',
+        ['-C', gitRoot, 'status', '--porcelain', '--', ...items.map((x) => x.relPath)],
+        { encoding: 'utf-8', timeout: 450, stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      const dirtyLines = out
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      if (dirtyLines.length === 0) continue;
+      for (const it of items) {
+        if (dirtyLines.some((line) => line.endsWith(it.basename) || line.includes(it.basename))) {
+          resultBasenames.add(it.basename);
+        }
+      }
+    } catch {
+      for (const it of items) resultBasenames.add(it.basename);
+    }
+  }
+
+  return Array.from(resultBasenames).slice(0, 8);
+}
+
 export function readRecentTurnContext(transcriptPath, historyCount = 10) {
   if (!transcriptPath || !existsSync(transcriptPath)) return null;
   const limitTurns = Math.max(1, Math.min(30, Number(historyCount) || 10));
@@ -64,7 +153,11 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
     const turns = [];
     let currentTurn = null;
     let lastStepIndex = 0;
-    const uncommittedFilesSet = new Set();
+    let turnCounter = 0;
+    let lastEntryStatus = '';
+    let sawSystemWakeupSinceUser = false;
+    const editedFileMap = new Map();
+    const runningStepTasks = new Map();
 
     for (const line of raw.split('\n')) {
       const trimmed = line.trim();
@@ -74,11 +167,15 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
         if (typeof entry.step_index === 'number') {
           lastStepIndex = Math.max(lastStepIndex, entry.step_index);
         }
+        lastEntryStatus = String(entry.status || '');
         if (entry.type === 'USER_INPUT') {
           if (entry.source && entry.source !== 'USER_EXPLICIT') continue;
           const text = extractUserRequestText(entry.content || '');
           if (!text) continue;
           if (currentTurn) turns.push(currentTurn);
+          turnCounter++;
+          sawSystemWakeupSinceUser = false;
+          runningStepTasks.clear();
           currentTurn = {
             stepIndex: entry.step_index ?? 0,
             userText: text,
@@ -103,16 +200,37 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
             }
           }
         } else if (entry.type === 'GENERIC' || entry.type === 'SYSTEM_MESSAGE') {
+          if (entry.type === 'SYSTEM_MESSAGE') {
+            sawSystemWakeupSinceUser = true;
+          }
           const c = String(entry.content || '');
           if (!c) continue;
-          const editRe = /(?:Made \d+ replacements?|Applied \d+ edits[^\n]*?) in ([^\s(\n]+)/g;
+
+          const bgStartMatch = c.match(/Tool is running as a background task with task id:\s*([^\s"'\\]+)/);
+          if (bgStartMatch) {
+            runningStepTasks.set(bgStartMatch[1], entry.step_index ?? lastStepIndex);
+          }
+          const bgDoneRe = /Task(?: id)?\s+["']?([^\s"']+)["']?\s+(?:finished|failed|was killed|stopped|canceled)/g;
+          let bm;
+          while ((bm = bgDoneRe.exec(c)) !== null) {
+            runningStepTasks.delete(bm[1]);
+          }
+          if (/All your (?:subagents and )?background tasks have been stopped/i.test(c)) {
+            runningStepTasks.clear();
+          }
+
+          const editRe = /(?:Made \d+ replacements?|Applied \d+ edits?[^\n]*?) in ([^\s(\n]+)/g;
           let em;
           while ((em = editRe.exec(c)) !== null) {
             const fullPath = em[1] || '';
             if (fullPath.includes('/.gemini/antigravity/brain/')) continue;
             const bname = basename(fullPath);
             if (bname) {
-              uncommittedFilesSet.add(bname);
+              editedFileMap.set(fullPath, {
+                fullPath,
+                basename: bname,
+                turnIdx: turnCounter,
+              });
               if (currentTurn && !currentTurn.editedFiles.includes(bname)) {
                 currentTurn.editedFiles.push(bname);
               }
@@ -123,7 +241,7 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
             /\d+\s+files?\s+changed,\s+\d+\s+insertions?/.test(c) ||
             /To (?:https:\/\/|git@)\S+[\s\S]{0,160}->\s*[\w./-]+/.test(c)
           ) {
-            uncommittedFilesSet.clear();
+            editedFileMap.clear();
             if (currentTurn) currentTurn.gitCommitted = true;
           }
         }
@@ -135,8 +253,11 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
     const selectedTurns = turns.slice(-limitTurns);
     const latestTurn = selectedTurns[selectedTurns.length - 1];
     const latestAssistantReply = latestTurn.assistantReply || '';
-    const uncommittedFiles = Array.from(uncommittedFilesSet).slice(0, 8);
+    const uncommittedFiles = resolveActiveUncommittedFiles(editedFileMap, turnCounter);
     const latestEditedFiles = Array.isArray(latestTurn.editedFiles) ? latestTurn.editedFiles.slice(0, 8) : [];
+    const hasInflightStepTask =
+      lastEntryStatus === 'RUNNING' ||
+      Array.from(runningStepTasks.values()).some((s) => s >= lastStepIndex - 3);
 
     let compactAssistant = latestAssistantReply;
     if (compactAssistant.length > 820) {
@@ -181,6 +302,7 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
 
     return {
       lastStepIndex,
+      latestUserStepIndex: latestTurn.stepIndex ?? 0,
       turnCountIncluded: selectedTurns.length,
       latestUserRaw: latestTurn.userText || '',
       recentUserMessages: selectedTurns.map((t) => t.userText.slice(0, 240)).filter(Boolean),
@@ -191,6 +313,8 @@ export function readRecentTurnContext(transcriptPath, historyCount = 10) {
       uncommittedFiles,
       latestEditedFiles,
       latestGitCommitted: Boolean(latestTurn.gitCommitted),
+      hasInflightStepTask,
+      endedWithSystemWakeup: sawSystemWakeupSinceUser,
       hasActionableFollowupCue,
     };
   } catch {
@@ -458,11 +582,26 @@ async function isSubagentConversation(conversationId) {
   }
 }
 
+export function markConversationBusy(conversationId, transcriptPath = '') {
+  const id = sanitizeConvId(conversationId);
+  if (!id) return null;
+  const resolved = resolveTranscriptPath(id, transcriptPath);
+  const ctx = resolved ? readRecentTurnContext(resolved, 2) : null;
+  const cur = getPrediction(id);
+  const stepIndex = ctx?.lastStepIndex ?? cur?.stepIndex ?? 0;
+  return savePrediction(id, {
+    stepIndex,
+    status: 'busy',
+    suggestion: '',
+  });
+}
+
 export async function generatePredictionForConversation({
   conversationId,
   transcriptPath = '',
   force = false,
   skipDelay = false,
+  fromStopHook = false,
   mockTurnContext = null,
 } = {}) {
   const id = sanitizeConvId(conversationId || 'sandbox-preview-00000000');
@@ -505,20 +644,44 @@ export async function generatePredictionForConversation({
   const stepIndex = turnContext.lastStepIndex || 0;
   const existing = getPrediction(id);
 
-  // Safety fallback if PreInvocation hook didn't catch a send (e.g. legacy session): settle any unsettled prior prediction
-  if (!mockTurnContext && existing && existing.stepIndex < stepIndex && existing.suggestion && !existing.settledAtSend) {
-    if (turnContext.latestUserRaw) {
-      settlePredictionOnSend(id, turnContext.latestUserRaw, existing.materializedKey || '');
-    }
+  // Safety fallback if PreInvocation hook didn't catch a genuine NEW user send (strictly requires latestUserStepIndex > existing.stepIndex!)
+  if (
+    !mockTurnContext &&
+    existing &&
+    existing.stepIndex < stepIndex &&
+    existing.suggestion &&
+    !existing.settledAtSend &&
+    turnContext.latestUserRaw &&
+    (turnContext.latestUserStepIndex ?? 0) > existing.stepIndex
+  ) {
+    settlePredictionOnSend(id, turnContext.latestUserRaw, existing.materializedKey || '', {
+      userStepIndex: turnContext.latestUserStepIndex,
+    });
   }
 
   if (!force) {
     if (
       existing &&
       existing.stepIndex === stepIndex &&
-      (existing.status === 'ready' || existing.status === 'skipped')
+      (existing.status === 'ready' || existing.status === 'skipped' || existing.status === 'busy')
     ) {
-      return { ok: true, cached: true, skipped: existing.status === 'skipped', prediction: existing };
+      return {
+        ok: true,
+        cached: true,
+        skipped: existing.status === 'skipped',
+        busy: existing.status === 'busy',
+        prediction: existing,
+      };
+    }
+    // If invoked via frontend turn_ended fallback while an async background task was just launched in this step, stay quiet!
+    if (
+      !fromStopHook &&
+      turnContext.hasInflightStepTask &&
+      !turnContext.asksChoiceOrConfirm &&
+      !turnContext.mentionsManualHandoff
+    ) {
+      const busyRec = savePrediction(id, { stepIndex, status: 'busy', suggestion: '' });
+      return { ok: true, busy: true, prediction: busyRec };
     }
     if (existing?.status !== 'error' && !tryAcquireTurnLock(id, stepIndex, 18000)) {
       return { ok: false, reason: 'already_inflight' };
@@ -586,8 +749,8 @@ export async function generatePredictionForConversation({
 
     if (suggestion === '__SKIP__' || (!suggestion && effectivePolicy !== 'always')) {
       const skipped = recordSkippedStat(id, stepIndex, 'model_selective_skip');
-      if (shouldRefreshAiPersona(profile)) {
-        enrichStyleProfileWithAI({ force: false }).catch(() => {});
+      if (!mockTurnContext && shouldRefreshAiPersona(profile)) {
+        await enrichStyleProfileWithAI({ force: false }).catch(() => {});
       }
       return { ok: true, skipped: true, prediction: skipped, profile };
     }
@@ -615,6 +778,8 @@ export async function generatePredictionForConversation({
       stepIndex,
       status: 'ready',
       suggestion,
+      baselineUserText: (turnContext.latestUserRaw || '').slice(0, 200),
+      baselineUserStep: turnContext.latestUserStepIndex ?? 0,
       modelUsed: llmRes.modelUsed,
       latencyMs: llmRes.latencyMs,
       generatedAt: Date.now(),
@@ -628,8 +793,8 @@ export async function generatePredictionForConversation({
       latencyMs: llmRes.latencyMs,
     });
 
-    if (shouldRefreshAiPersona(profile)) {
-      enrichStyleProfileWithAI({ force: false }).catch(() => {});
+    if (!mockTurnContext && shouldRefreshAiPersona(profile)) {
+      await enrichStyleProfileWithAI({ force: false }).catch(() => {});
     }
 
     return { ok: true, prediction: saved, profile };

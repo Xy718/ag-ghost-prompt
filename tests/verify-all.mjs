@@ -19,6 +19,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir, userInfo } from 'node:os';
@@ -33,19 +34,30 @@ import {
 import { resolveLsEndpoint } from '../core/ls-client.mjs';
 import {
   BUILTIN_DISLIKE_RULES,
+  LOCKS_DIR,
+  MODELS_CACHE_PATH,
   PREDICTIONS_DIR,
   SETTINGS_PATH,
   STATS_PATH,
+  STYLE_PROFILE_PATH,
+  extractUserEditDelta,
   getPrediction,
   getSettings,
+  getStats,
   markPendingMaterialized,
   mergeAiDislikeCandidates,
   normalizeDislikeKey,
+  pruneStaleLocks,
+  releaseTurnLock,
   savePrediction,
   settlePredictionOnSend,
+  tryAcquireTurnLock,
   updateSettings,
 } from '../core/state-store.mjs';
-import { buildUserStyleProfile } from '../core/style-profiler.mjs';
+import {
+  buildUserStyleProfile,
+  stripEchoedGpUtterance,
+} from '../core/style-profiler.mjs';
 import {
   REPO_ROOT,
   TARGET_PLUGIN_DIR,
@@ -275,9 +287,111 @@ async function testStyleProfilerAndLivePrediction() {
     const committedCtx = readRecentTurnContext(editJsonl, 5);
     assert.deepEqual(committedCtx.uncommittedFiles, [], 'Git commit must clear uncommitted file list');
     assert.equal(committedCtx.latestGitCommitted, true);
+
+    // Bug 3a: Real local non-Git directory (e.g. ~/.agents/skills/*) MUST NEVER appear in uncommittedFiles
+    const nonGitDir = join(tmpDir, 'local-skill-no-git');
+    execFileSync('mkdir', ['-p', nonGitDir]);
+    const nonGitFile = join(nonGitDir, 'SKILL.md');
+    writeFileSync(nonGitFile, '# skill\n', 'utf-8');
+    const nonGitJsonl = join(tmpDir, 'non-git.jsonl');
+    writeFileSync(
+      nonGitJsonl,
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 1, content: '<USER_REQUEST>改一下技能说明</USER_REQUEST>' }),
+        JSON.stringify({ type: 'GENERIC', step_index: 2, content: `Applied 1 edit in ${nonGitFile} (+2/-1 lines).` }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 3, response: '已更新本地技能说明。' }),
+      ].join('\n') + '\n',
+      'utf-8'
+    );
+    const nonGitCtx = readRecentTurnContext(nonGitJsonl, 5);
+    assert.deepEqual(nonGitCtx.uncommittedFiles, [], 'Non-Git local directory edits must NOT trigger uncommitted git prompts');
+
+    // Bug 3b: Real local Git repo tracks dirty status via git status --porcelain and expires after >3 user turns
+    const realGitDir = join(tmpDir, 'real-git-repo');
+    execFileSync('mkdir', ['-p', realGitDir]);
+    execFileSync('git', ['-C', realGitDir, 'init', '-q']);
+    const trackedFile = join(realGitDir, 'app.mjs');
+    writeFileSync(trackedFile, 'export const v = 2;\n', 'utf-8');
+    const realGitJsonl = join(tmpDir, 'real-git.jsonl');
+    writeFileSync(
+      realGitJsonl,
+      [
+        JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 1, content: '<USER_REQUEST>改下版本号</USER_REQUEST>' }),
+        JSON.stringify({ type: 'GENERIC', step_index: 2, content: `Applied 1 edit in ${trackedFile} (+1/-1 lines).` }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 3, response: '已修改 app.mjs。' }),
+      ].join('\n') + '\n',
+      'utf-8'
+    );
+    assert.deepEqual(readRecentTurnContext(realGitJsonl, 5).uncommittedFiles, ['app.mjs']);
+
+    // Advance 4 unrelated user turns without touching app.mjs -> must decay and stop nagging!
+    const decayTurns = [];
+    for (let t = 1; t <= 4; t++) {
+      decayTurns.push(JSON.stringify({ type: 'USER_INPUT', source: 'USER_EXPLICIT', step_index: 3 + t * 2, content: `<USER_REQUEST>换个新话题第${t}轮</USER_REQUEST>` }));
+      decayTurns.push(JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 4 + t * 2, response: `已回答新话题第${t}轮。` }));
+    }
+    writeFileSync(realGitJsonl, readFileSync(realGitJsonl, 'utf-8') + decayTurns.join('\n') + '\n', 'utf-8');
+    assert.deepEqual(
+      readRecentTurnContext(realGitJsonl, 10).uncommittedFiles,
+      [],
+      'Edits older than MAX_UNCOMMITTED_TURN_AGE (3 turns) must decay across topic shifts'
+    );
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });
   }
+
+  // Bug 1 & Bug 5: Named non-hex lock keys ('dislike-ai-distill-lock'), stale lock pruning & stable modelId normalization
+  releaseTurnLock('dislike-ai-distill-lock', 0);
+  const acquiredDistill = tryAcquireTurnLock('dislike-ai-distill-lock', 0, 5000);
+  assert.equal(acquiredDistill, true, 'Named lock key dislike-ai-distill-lock must acquire successfully');
+  assert.equal(
+    tryAcquireTurnLock('dislike-ai-distill-lock', 0, 5000),
+    false,
+    'Active named lock must block duplicate concurrent distillation'
+  );
+  releaseTurnLock('dislike-ai-distill-lock', 0);
+
+  // Create a synthetic expired lock file (backdate mtime by 1h) and verify pruneStaleLocks removes it
+  const staleLockFile = join(LOCKS_DIR, 'synthetic-expired_0.lock');
+  writeFileSync(staleLockFile, String(process.pid), 'utf-8');
+  const oneHourAgo = new Date(Date.now() - 3600_000);
+  utimesSync(staleLockFile, oneHourAgo, oneHourAgo);
+  const prunedCount = pruneStaleLocks(60_000);
+  assert.ok(prunedCount >= 1, 'pruneStaleLocks must delete expired .lock files');
+  assert.equal(existsSync(staleLockFile), false, 'Expired .lock file must be removed from LOCKS_DIR');
+
+  if (existsSync(MODELS_CACHE_PATH)) {
+    const cachedModels = JSON.parse(readFileSync(MODELS_CACHE_PATH, 'utf-8'))?.models || [];
+    const sampleWithPlaceholder = cachedModels.find(
+      (m) => /^MODEL_PLACEHOLDER_/i.test(String(m.enumModel || '')) && m.modelId
+    );
+    if (sampleWithPlaceholder) {
+      const migrated = updateSettings({ antigravityModel: sampleWithPlaceholder.enumModel });
+      assert.equal(
+        migrated.antigravityModel,
+        sampleWithPlaceholder.modelId,
+        'Volatile MODEL_PLACEHOLDER_* must auto-normalize to stable modelId'
+      );
+    }
+  }
+
+  // Bug 4: Echo-chamber de-pollution & user Edit Delta extraction
+  const sampleGp = '可以，按通用机制把这几处问题一并修好，别写死硬编码，顺便补上回归测试';
+  assert.equal(
+    stripEchoedGpUtterance(sampleGp, [sampleGp]),
+    '',
+    'Unedited accepted GP suggestion must be stripped from correction mining'
+  );
+  const editedByUser = `${sampleGp}，注意不要只给mac修，windows也得修`;
+  const extractedDelta = stripEchoedGpUtterance(editedByUser, [sampleGp]);
+  assert.ok(
+    extractedDelta.includes('windows也得修'),
+    `Expected user edit delta to preserve hand-typed suffix, got "${extractedDelta}"`
+  );
+  assert.equal(
+    extractUserEditDelta(sampleGp, editedByUser),
+    '注意不要只给mac修，windows也得修'
+  );
 
   // Verify selective NONE & low-value generic filler suppression
   assert.equal(sanitizeSuggestedPlaceholder('NONE', profile), '__SKIP__');
@@ -336,6 +450,11 @@ async function testStopAndSendTimeHooks() {
   assert.equal(settledA.status, 'accepted', 'Materialized + edited send must settle immediately as accepted');
   assert.equal(settledA.actedKey, 'Tab');
   assert.equal(settledA.settledAtSend, true);
+  assert.equal(settledA.userEditDelta, '顺便看下日志', 'Accepted edited draft must capture hand-typed userEditDelta');
+  assert.ok(
+    (getStats().editDeltas || []).some((d) => d.delta === '顺便看下日志'),
+    'stats.editDeltas must record post-materialization human edits for profiler distillation'
+  );
 
   // Case B: Tab materialize + wipe draft and type completely different message -> immediately settles as 'ignored'!
   const convWiped = '00000000-0000-4000-8000-000000000004';
@@ -373,7 +492,68 @@ async function testStopAndSendTimeHooks() {
   assert.equal(afterHook.settledAtSend, true);
   assert.equal(afterHook.actualUserReply, '先别部署，加一个条数配置项');
 
-  console.log(`  PASS: Stop (${elapsed}ms) & PreInvocation (${hookElapsed}ms) immediate send-time settlement verified`);
+  // Bug 2a: Stop hook with fullyIdle: false (background async task / subagent still running) marks conversation 'busy' without premature prediction
+  const convBusy = '00000000-0000-4000-8000-000000000007';
+  savePrediction(convBusy, { stepIndex: 10, status: 'ready', suggestion: '旧轮次建议' });
+  const busyOut = execFileSync(STOP_HOOK, [], {
+    input: JSON.stringify({
+      conversationId: convBusy,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: false,
+    }),
+    encoding: 'utf-8',
+    timeout: 3000,
+  });
+  assert.equal(JSON.parse(busyOut.trim()).decision, 'allow');
+  let afterBusy = getPrediction(convBusy);
+  const busyDeadline = Date.now() + 1800;
+  while (afterBusy?.status !== 'busy' && Date.now() < busyDeadline) {
+    await new Promise((r) => setTimeout(r, 40));
+    afterBusy = getPrediction(convBusy);
+  }
+  assert.equal(afterBusy?.status, 'busy', 'Stop hook with fullyIdle=false must mark conversation busy to suppress premature mid-task GP');
+
+  // Bug 2b: Background <SYSTEM_MESSAGE> wakeup or stale previous-turn user text must NEVER settle active prediction as phantom 'ignored'
+  const convWake = '00000000-0000-4000-8000-000000000008';
+  savePrediction(convWake, {
+    stepIndex: 20,
+    status: 'ready',
+    suggestion: '帮我看下压测汇总结果',
+    baselineUserText: '开始跑一下第一阶段压测',
+    baselineUserStep: 15,
+  });
+  const ignoredBefore = getStats().ignoredCount;
+
+  // 1) Direct <SYSTEM_MESSAGE> payload
+  const sysRes = settlePredictionOnSend(
+    convWake,
+    '<SYSTEM_MESSAGE>Background command finished with exit code 0</SYSTEM_MESSAGE>',
+    { source: 'pre_invocation_hook' }
+  );
+  assert.equal(sysRes.status, 'ready', '<SYSTEM_MESSAGE> wakeup must NOT settle active prediction');
+
+  // 2) Stale previous user step index (<= prediction.stepIndex) or identical baselineUserText on hook wakeup
+  const staleStepRes = settlePredictionOnSend(convWake, '开始跑一下第一阶段压测', {
+    source: 'pre_invocation_hook',
+    userStepIndex: 15,
+  });
+  assert.equal(staleStepRes.status, 'ready', 'Stale previous-turn user input on background wakeup must NOT settle prediction');
+  assert.equal(getStats().ignoredCount, ignoredBefore, 'Background wakeups must produce 0 phantom ignored increments');
+
+  // 3) Real PreInvocation hook receiving <SYSTEM_MESSAGE> leaves prediction 'ready'
+  execFileSync(PRE_INVOCATION_HOOK, [], {
+    input: JSON.stringify({
+      conversationId: convWake,
+      invocationNum: 21,
+      lastUserInput: '<SYSTEM_MESSAGE>Subagent research completed</SYSTEM_MESSAGE>',
+    }),
+    encoding: 'utf-8',
+    timeout: 3000,
+  });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(getPrediction(convWake)?.status, 'ready', 'PreInvocation hook must ignore <SYSTEM_MESSAGE> wakeups');
+
+  console.log(`  PASS: Stop (${elapsed}ms), fullyIdle=false busy guard, <SYSTEM_MESSAGE> wakeup guard & PreInvocation (${hookElapsed}ms) verified`);
 }
 
 async function testMcpServerAndPanel() {
@@ -825,6 +1005,7 @@ async function testBridgeScriptsCompileAndKeySimulation() {
 
 const statsBackup = existsSync(STATS_PATH) ? readFileSync(STATS_PATH, 'utf-8') : null;
 const settingsBackup = existsSync(SETTINGS_PATH) ? readFileSync(SETTINGS_PATH, 'utf-8') : null;
+const styleProfileBackup = existsSync(STYLE_PROFILE_PATH) ? readFileSync(STYLE_PROFILE_PATH, 'utf-8') : null;
 try {
   await testPortability();
   await testStandaloneAndCoexistenceAsar();
@@ -839,9 +1020,14 @@ try {
   if (settingsBackup !== null) {
     writeFileSync(SETTINGS_PATH, settingsBackup, { mode: 0o600 });
   }
-  for (const suffix of ['1', '2', '3', '4', '5', '6']) {
-    rmSync(join(PREDICTIONS_DIR, `00000000-0000-4000-8000-00000000000${suffix}.json`), { force: true });
+  if (styleProfileBackup !== null) {
+    writeFileSync(STYLE_PROFILE_PATH, styleProfileBackup, { mode: 0o600 });
   }
+  for (const suffix of ['1', '2', '3', '4', '5', '6', '7', '8']) {
+    rmSync(join(PREDICTIONS_DIR, `00000000-0000-4000-8000-00000000000${suffix}.json`), { force: true });
+    rmSync(join(LOCKS_DIR, `00000000-0000-4000-8000-00000000000${suffix}_0.lock`), { force: true });
+  }
+  releaseTurnLock('dislike-ai-distill-lock', 0);
 }
 
 console.log('\nALL 6 END-TO-END VERIFICATION SUITES PASSED!');

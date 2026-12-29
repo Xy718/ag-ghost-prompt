@@ -365,7 +365,7 @@
       lastMaterializedAt: 0,
       manualGeneratingUntil: 0,
       manualRequestedSince: 0,
-      nativePhSample: null,
+      turnEndTimer: null,
       showing: false,
       cleanup() {},
     };
@@ -538,6 +538,7 @@
       editorEl.removeEventListener('beforeinput', onInputOrPaste, true);
       editorEl.removeEventListener('input', onInputOrPaste, true);
       editorEl.removeEventListener('keydown', onKeyDownCapture, true);
+      if (inst.turnEndTimer) clearTimeout(inst.turnEndTimer);
       if (ghostHost.isConnected) ghostHost.remove();
       box.removeAttribute('data-ag-gp-showing');
       box.removeAttribute('data-ag-gp-inline');
@@ -602,9 +603,25 @@
     const pred = convId && bridgeState.predictions ? bridgeState.predictions[convId] : null;
     const running = isConversationRunning(inst.box);
 
-    // Detect live turn completion (RUNNING -> IDLE) as backup trigger
+    // Detect live turn completion (RUNNING -> IDLE) as debounced backup trigger.
+    // Deferring 750ms lets Stop hook's authoritative `fullyIdle` check write `generating` or `busy` first,
+    // preventing premature mid-task predictions while background tasks or subagents are still running.
     if (inst.wasRunning && !running && convId && enabled) {
-      sendBridgeCmd({ cmd: 'turn_ended', conversationId: convId });
+      if (inst.turnEndTimer) clearTimeout(inst.turnEndTimer);
+      const prevUpdatedAt = Number(pred?.updatedAt || 0);
+      inst.turnEndTimer = setTimeout(() => {
+        inst.turnEndTimer = null;
+        if (!inst.box.isConnected || isConversationRunning(inst.box)) return;
+        const latestPred = bridgeState.predictions ? bridgeState.predictions[convId] : null;
+        if (latestPred && Number(latestPred.updatedAt || 0) > prevUpdatedAt) return;
+        if (latestPred && latestPred.status === 'busy' && Date.now() - Number(latestPred.updatedAt || 0) < 15000) {
+          return;
+        }
+        sendBridgeCmd({ cmd: 'turn_ended', conversationId: convId });
+      }, 750);
+    } else if (running && inst.turnEndTimer) {
+      clearTimeout(inst.turnEndTimer);
+      inst.turnEndTimer = null;
     }
     inst.wasRunning = running;
 

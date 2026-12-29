@@ -18,8 +18,11 @@ if [ -x "$NODE_RUNNER" ] && [ -f "$CLI_SCRIPT" ] && [ -n "$PAYLOAD" ]; then
       const idle = data.fullyIdle !== false;
       const convId = String(data.conversationId || "");
       const tPath = String(data.transcriptPath || "");
-      if (convId && idle && (!reason || reason === "NO_TOOL_CALL")) {
-        const child = spawn(process.execPath, [process.argv[2], "trigger", "--conversation", convId, "--transcript", tPath], {
+      if (convId && (!reason || reason === "NO_TOOL_CALL")) {
+        const subCmd = idle
+          ? [process.argv[2], "trigger", "--conversation", convId, "--transcript", tPath, "--from-stop-hook"]
+          : [process.argv[2], "mark-busy", "--conversation", convId, "--transcript", tPath];
+        const child = spawn(process.execPath, subCmd, {
           detached: true,
           stdio: "ignore",
           env: process.env,

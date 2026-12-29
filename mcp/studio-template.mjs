@@ -1825,9 +1825,10 @@ export function buildSharedControllerScript() {
       if (Array.isArray(models)) {
         for (const m of models) {
           const opt = document.createElement('option');
-          opt.value = m.enumModel;
+          const stableVal = m.modelId || m.enumModel;
+          opt.value = stableVal;
           opt.textContent = m.label;
-          if (m.enumModel === prevVal || m.modelId === prevVal) {
+          if (m.modelId === prevVal || m.enumModel === prevVal) {
             opt.selected = true;
             matched = true;
           }

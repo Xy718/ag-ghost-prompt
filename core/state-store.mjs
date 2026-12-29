@@ -137,6 +137,7 @@ export const DEFAULT_STATS = {
   },
   acceptedSamples: [],
   ignoredSamples: [],
+  editDeltas: [],
   totalLatencyMs: 0,
   avgLatencyMs: 0,
   recentHistory: [],
@@ -205,6 +206,18 @@ function normalizeSettingsShape(merged) {
   }
   if (merged.enterBehavior !== 'send') merged.enterBehavior = 'materialize';
   if (merged.provider !== 'openai_compatible') merged.provider = 'antigravity';
+
+  const rawModel = String(merged.antigravityModel || 'auto').trim() || 'auto';
+  if (rawModel !== 'auto' && rawModel.startsWith('MODEL_')) {
+    const cached = readJsonSafe(MODELS_CACHE_PATH, null);
+    const hit = Array.isArray(cached?.models)
+      ? cached.models.find((m) => m && m.enumModel === rawModel && m.modelId)
+      : null;
+    merged.antigravityModel = hit ? hit.modelId : rawModel;
+  } else {
+    merged.antigravityModel = rawModel;
+  }
+
   const cp = merged.customPrompts && typeof merged.customPrompts === 'object' ? merged.customPrompts : {};
   merged.customPrompts = {
     predictorSystem: String(cp.predictorSystem || '').replace(/\u00b7/g, '，'),
@@ -360,10 +373,16 @@ export function isEffectiveEnabled() {
 }
 
 const UUID_SAFE_RE = /^[0-9a-f-]{8,64}$/i;
+const LOCK_KEY_SAFE_RE = /^[a-z0-9_-]{3,80}$/i;
 
 export function sanitizeConvId(convId) {
   const s = String(convId || '').trim().toLowerCase();
   return UUID_SAFE_RE.test(s) ? s : '';
+}
+
+export function sanitizeLockKey(lockKey) {
+  const s = String(lockKey || '').trim().toLowerCase();
+  return LOCK_KEY_SAFE_RE.test(s) ? s : '';
 }
 
 export function getPrediction(convId) {
@@ -407,7 +426,7 @@ export function markPendingMaterialized(convId, keyName = 'Tab') {
   });
 }
 
-function computeBigramSimilarity(a, b) {
+export function computeBigramSimilarity(a, b) {
   const s1 = String(a || '').replace(/\s+/g, '');
   const s2 = String(b || '').replace(/\s+/g, '');
   if (!s1 || !s2) return 0;
@@ -427,28 +446,85 @@ function computeBigramSimilarity(a, b) {
   return (2 * hits) / (bg1.size + total2);
 }
 
-function stripRequestTags(raw) {
+export function stripRequestTags(raw) {
   const str = String(raw || '').trim();
   const m = str.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
   return (m ? m[1] : str).trim();
 }
 
+export function extractUserEditDelta(predicted, sentText) {
+  const p = String(predicted || '').trim();
+  const s = String(sentText || '').trim();
+  if (!p || !s || p === s) return '';
+  const corePred = p.replace(/[。.！!？?，,；;：:\s]+$/, '');
+  if (corePred.length >= 4 && s.includes(corePred)) {
+    const idx = s.indexOf(corePred);
+    const before = s.slice(0, idx).replace(/^[。.！!？?，,；;：:\s]+|[。.！!？?，,；;：:\s]+$/g, '');
+    const after = s.slice(idx + corePred.length).replace(/^[。.！!？?，,；;：:\s]+|[。.！!？?，,；;：:\s]+$/g, '');
+    const combined = [before, after].filter((part) => part.length >= 4).join('；');
+    return combined.trim();
+  }
+  // Fallback: strip longest common prefix and longest common suffix
+  let pre = 0;
+  const minLen = Math.min(p.length, s.length);
+  while (pre < minLen && p[pre] === s[pre]) pre++;
+  let suf = 0;
+  while (suf < minLen - pre && p[p.length - 1 - suf] === s[s.length - 1 - suf]) suf++;
+  const inserted = s.slice(pre, s.length - suf).replace(/^[。.！!？?，,；;：:\s]+|[。.！!？?，,；;：:\s]+$/g, '');
+  return inserted.length >= 5 ? inserted : '';
+}
+
 /**
  * Settles the current turn's prediction IMMEDIATELY at the moment the user sends their message!
- * Triggered both by frontend submit capture and PreInvocation hook (invocationNum === 1).
+ * Guards strictly against background task / subagent <SYSTEM_MESSAGE> wakeups re-settling stale user inputs.
  */
-export function settlePredictionOnSend(convId, rawSentMessage = '', keyHint = '') {
+export function settlePredictionOnSend(convId, rawSentMessage = '', keyHint = '', options = {}) {
+  let resolvedKeyHint = keyHint;
+  let resolvedOptions = options || {};
+  if (typeof keyHint === 'object' && keyHint !== null) {
+    resolvedOptions = keyHint;
+    resolvedKeyHint = '';
+  }
   const cur = getPrediction(convId);
   if (!cur || !cur.suggestion) return null;
-  if (cur.settledAtSend || cur.status === 'skipped' || cur.status === 'error' || cur.status === 'generating') {
+  if (
+    cur.settledAtSend ||
+    cur.status === 'skipped' ||
+    cur.status === 'busy' ||
+    cur.status === 'error' ||
+    cur.status === 'generating'
+  ) {
     return cur;
   }
 
-  const sentText = stripRequestTags(rawSentMessage);
+  const rawStr = String(rawSentMessage || '');
+  if (rawStr.includes('<SYSTEM_MESSAGE>') && !/<USER_REQUEST>/i.test(rawStr)) {
+    return cur;
+  }
+
+  if (
+    typeof resolvedOptions.userStepIndex === 'number' &&
+    typeof cur.stepIndex === 'number' &&
+    resolvedOptions.userStepIndex <= cur.stepIndex
+  ) {
+    return cur;
+  }
+
+  const sentText = stripRequestTags(rawStr);
   if (!sentText) return cur;
 
+  const usedMaterializeKey = resolvedKeyHint || cur.materializedKey || '';
+  if (
+    !usedMaterializeKey &&
+    resolvedOptions.source !== 'composer_submit' &&
+    cur.baselineUserText &&
+    stripRequestTags(cur.baselineUserText) === sentText &&
+    !(typeof resolvedOptions.userStepIndex === 'number' && resolvedOptions.userStepIndex > cur.stepIndex)
+  ) {
+    return cur;
+  }
+
   const predicted = cur.suggestion.trim();
-  const usedMaterializeKey = keyHint || cur.materializedKey || '';
   const similarity = computeBigramSimilarity(predicted, sentText);
 
   // Adopted if:
@@ -459,12 +535,14 @@ export function settlePredictionOnSend(convId, rawSentMessage = '', keyHint = ''
 
   const finalStatus = isAccepted ? 'accepted' : 'ignored';
   const actedKey = isAccepted ? (usedMaterializeKey || 'Tab') : null;
+  const editDelta = isAccepted ? extractUserEditDelta(predicted, sentText) : '';
 
   const updated = savePrediction(convId, {
     ...cur,
     status: finalStatus,
     actedKey,
-    actualUserReply: sentText.slice(0, 140),
+    actualUserReply: sentText.slice(0, 180),
+    userEditDelta: editDelta || undefined,
     settledAtSend: true,
     settledAt: Date.now(),
   });
@@ -482,6 +560,17 @@ export function settlePredictionOnSend(convId, rawSentMessage = '', keyHint = ''
       sampleToSave,
       ...(stats.acceptedSamples || []).filter((x) => x !== sampleToSave),
     ].slice(0, 12);
+    if (editDelta.length >= 4) {
+      const dItem = {
+        predicted: predicted.slice(0, 100),
+        delta: editDelta.slice(0, 120),
+        ts: Date.now(),
+      };
+      stats.editDeltas = [
+        dItem,
+        ...(stats.editDeltas || []).filter((x) => x?.delta !== dItem.delta),
+      ].slice(0, 15);
+    }
   } else {
     stats.ignoredCount = (stats.ignoredCount || 0) + 1;
     const item = {
@@ -554,7 +643,7 @@ export function recordGeneratedStat(entry) {
     actedKey: null,
     createdAt: Date.now(),
   };
-  stats.recentHistory = [historyItem, ...(Array.isArray(stats.recentHistory) ? stats.recentHistory : [])].slice(0, 25);
+  stats.recentHistory = [historyItem, ...(Array.isArray(stats.recentHistory) ? stats.recentHistory : [])].slice(0, 80);
   writeJsonAtomic(STATS_PATH, stats, 0o600);
   return stats;
 }
@@ -562,6 +651,16 @@ export function recordGeneratedStat(entry) {
 export function getStats() {
   const saved = readJsonSafe(STATS_PATH, {});
   const ignoredCount = Number(saved?.ignoredCount ?? saved?.dismissedCount ?? 0);
+  const rawIgnored = Array.isArray(saved?.ignoredSamples) ? saved.ignoredSamples : [];
+  // Collapse consecutive phantom duplicate-actual entries from legacy background-task wakeups
+  const dedupedIgnored = [];
+  let prevActual = null;
+  for (const item of rawIgnored) {
+    const act = typeof item === 'object' && item ? String(item.actual || '').trim() : '';
+    if (act && act === prevActual) continue;
+    if (act) prevActual = act;
+    dedupedIgnored.push(item);
+  }
   return {
     ...DEFAULT_STATS,
     ...(saved && typeof saved === 'object' ? saved : {}),
@@ -572,7 +671,8 @@ export function getStats() {
       ...(saved?.acceptedByKey && typeof saved.acceptedByKey === 'object' ? saved.acceptedByKey : {}),
     },
     acceptedSamples: Array.isArray(saved?.acceptedSamples) ? saved.acceptedSamples : [],
-    ignoredSamples: Array.isArray(saved?.ignoredSamples) ? saved.ignoredSamples : [],
+    ignoredSamples: dedupedIgnored,
+    editDeltas: Array.isArray(saved?.editDeltas) ? saved.editDeltas : [],
     recentHistory: Array.isArray(saved?.recentHistory) ? saved.recentHistory : [],
   };
 }
@@ -583,9 +683,30 @@ export function emitHeartbeat(payload) {
   } catch {}
 }
 
-export function tryAcquireTurnLock(convId, stepIndex, ttlMs = 18000) {
+export function pruneStaleLocks(maxAgeMs = 10 * 60 * 1000) {
+  try {
+    if (!existsSync(LOCKS_DIR)) return 0;
+    const now = Date.now();
+    let removed = 0;
+    for (const f of readdirSync(LOCKS_DIR)) {
+      if (!f.endsWith('.lock')) continue;
+      const full = join(LOCKS_DIR, f);
+      try {
+        if (now - statSync(full).mtimeMs >= maxAgeMs) {
+          rmSync(full, { force: true });
+          removed++;
+        }
+      } catch {}
+    }
+    return removed;
+  } catch {
+    return 0;
+  }
+}
+
+export function tryAcquireTurnLock(lockKey, stepIndex = 0, ttlMs = 18000) {
   ensureDataDirs();
-  const id = sanitizeConvId(convId);
+  const id = sanitizeLockKey(lockKey);
   if (!id) return false;
   const lockFile = join(LOCKS_DIR, `${id}_${stepIndex}.lock`);
   try {
@@ -597,10 +718,21 @@ export function tryAcquireTurnLock(convId, stepIndex, ttlMs = 18000) {
       rmSync(lockFile, { force: true });
     }
     writeFileSync(lockFile, String(process.pid), { flag: 'wx', mode: 0o600 });
+    if (!UUID_SAFE_RE.test(id) || Math.random() < 0.1) {
+      pruneStaleLocks();
+    }
     return true;
   } catch {
     return false;
   }
+}
+
+export function releaseTurnLock(lockKey, stepIndex = 0) {
+  const id = sanitizeLockKey(lockKey);
+  if (!id) return;
+  try {
+    rmSync(join(LOCKS_DIR, `${id}_${stepIndex}.lock`), { force: true });
+  } catch {}
 }
 
 function pruneOldPredictions() {
@@ -616,4 +748,5 @@ function pruneOldPredictions() {
       rmSync(old.full, { force: true });
     }
   } catch {}
+  pruneStaleLocks();
 }

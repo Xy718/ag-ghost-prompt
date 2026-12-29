@@ -13,7 +13,10 @@ import {
   LS_ENDPOINT_PATH,
   LS_VERIFIED_ENDPOINT_PATH,
   MODELS_CACHE_PATH,
+  SETTINGS_PATH,
+  getSettings,
   readJsonSafe,
+  updateSettings,
   writeJsonAtomic,
 } from './state-store.mjs';
 
@@ -344,6 +347,16 @@ export async function listAvailableFastModels() {
   if (models.length > 0) {
     cachedModels = { key: epKey, fetchedAt: Date.now(), models };
     writeJsonAtomic(MODELS_CACHE_PATH, { updatedAt: Date.now(), models }, 0o600);
+    // Seamlessly upgrade any legacy volatile MODEL_PLACEHOLDER_* setting on disk to stable modelId
+    try {
+      const rawSaved = readJsonSafe(SETTINGS_PATH, null);
+      if (rawSaved?.antigravityModel && String(rawSaved.antigravityModel).startsWith('MODEL_')) {
+        const hit = models.find((m) => m.enumModel === rawSaved.antigravityModel && m.modelId);
+        if (hit) {
+          updateSettings({ antigravityModel: hit.modelId });
+        }
+      }
+    } catch {}
     return models;
   }
 

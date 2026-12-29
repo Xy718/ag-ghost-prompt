@@ -9,7 +9,9 @@
  */
 import {
   generatePredictionForConversation,
+  markConversationBusy,
   readRecentTurnContext,
+  resolveTranscriptPath,
 } from './predictor.mjs';
 import {
   getPrediction,
@@ -19,6 +21,7 @@ import {
   markPendingMaterialized,
   markPredictionFeedback,
   settlePredictionOnSend,
+  stripRequestTags,
   updateSettings,
 } from './state-store.mjs';
 import {
@@ -65,8 +68,18 @@ if (cmd === 'trigger') {
     transcriptPath: String(flags.transcript || ''),
     force: Boolean(flags.force),
     skipDelay: Boolean(flags['skip-delay']),
+    fromStopHook: Boolean(flags['from-stop-hook']),
   });
   console.log(JSON.stringify(res, null, 2));
+  process.exit(0);
+}
+
+if (cmd === 'mark-busy') {
+  const res = markConversationBusy(
+    String(flags.conversation || ''),
+    String(flags.transcript || '')
+  );
+  console.log(JSON.stringify({ ok: Boolean(res), prediction: res }, null, 2));
   process.exit(0);
 }
 
@@ -80,7 +93,8 @@ if (cmd === 'settle-send') {
   const res = settlePredictionOnSend(
     String(flags.conversation || ''),
     String(flags.text || ''),
-    String(flags.key || '')
+    String(flags.key || ''),
+    { source: 'composer_submit' }
   );
   console.log(JSON.stringify({ ok: Boolean(res), prediction: res }, null, 2));
   process.exit(0);
@@ -90,13 +104,50 @@ if (cmd === 'hook-pre-invocation') {
   try {
     const data = JSON.parse(String(flags.payload || '{}'));
     const convId = String(data.conversationId || '');
-    let sentText = String(data.lastUserInput || '').trim();
-    if (!sentText && data.transcriptPath) {
-      const ctx = readRecentTurnContext(String(data.transcriptPath), 1);
-      sentText = String(ctx?.latestUserRaw || '').trim();
+    const cur = getPrediction(convId);
+    if (!cur || !cur.suggestion || cur.settledAtSend) {
+      console.log(JSON.stringify({ ok: false, reason: 'no_active_prediction' }));
+      process.exit(0);
     }
+
+    const rawInput = String(data.lastUserInput || '').trim();
+    if (rawInput.includes('<SYSTEM_MESSAGE>') && !/<USER_REQUEST>/i.test(rawInput)) {
+      console.log(JSON.stringify({ ok: false, reason: 'system_wakeup_ignored' }));
+      process.exit(0);
+    }
+
+    const resolvedTf = resolveTranscriptPath(convId, String(data.transcriptPath || ''));
+    const ctx = resolvedTf ? readRecentTurnContext(resolvedTf, 2) : null;
+
+    let sentText = rawInput;
+    let userStepIndex;
+    if (!sentText && ctx) {
+      if ((ctx.latestUserStepIndex ?? -1) <= (cur.stepIndex ?? -1)) {
+        console.log(JSON.stringify({ ok: false, reason: 'background_wakeup_no_new_user_turn' }));
+        process.exit(0);
+      }
+      sentText = String(ctx.latestUserRaw || '').trim();
+      userStepIndex = ctx.latestUserStepIndex;
+    } else if (sentText && ctx) {
+      const strippedSent = stripRequestTags(sentText);
+      const strippedLatest = stripRequestTags(ctx.latestUserRaw || '');
+      // If transcript already reflects this exact user message at an older step (<= cur.stepIndex),
+      // then PreInvocation is merely re-running during a tool-loop or background wakeup!
+      if (
+        strippedSent &&
+        strippedSent === strippedLatest &&
+        (ctx.latestUserStepIndex ?? -1) <= (cur.stepIndex ?? -1)
+      ) {
+        console.log(JSON.stringify({ ok: false, reason: 'stale_user_input_on_wakeup' }));
+        process.exit(0);
+      }
+    }
+
     if (convId && sentText) {
-      const res = settlePredictionOnSend(convId, sentText, '');
+      const res = settlePredictionOnSend(convId, sentText, '', {
+        source: 'pre_invocation',
+        userStepIndex,
+      });
       console.log(JSON.stringify({ ok: Boolean(res), prediction: res }));
     } else {
       console.log(JSON.stringify({ ok: false, reason: 'missing_conv_or_input' }));

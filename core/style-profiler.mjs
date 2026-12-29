@@ -17,11 +17,15 @@ import {
 } from './ls-client.mjs';
 import {
   BRAIN_DIR,
+  PREDICTIONS_DIR,
+  STYLE_PROFILE_PATH,
+  computeBigramSimilarity,
+  extractUserEditDelta,
   getSettings,
   getStats,
   mergeAiDislikeCandidates,
   readJsonSafe,
-  STYLE_PROFILE_PATH,
+  releaseTurnLock,
   tryAcquireTurnLock,
   writeJsonAtomic,
 } from './state-store.mjs';
@@ -57,6 +61,87 @@ export function extractUserRequestText(rawContent) {
   return redactSecrets(body);
 }
 
+const GP_ECHO_STOCK_MARKERS = [
+  /隐私脱敏检查/,
+  /按通用机制/,
+  /别写死硬编码/,
+  /补上回归测试/,
+  /克制原生质感/,
+  /实测回归验证/,
+  /别碰我本机环境直接发版/,
+  /没写死、是通用机制/,
+];
+
+export function collectKnownGpSuggestions(stats = null) {
+  const s = stats || getStats();
+  const pool = new Set();
+  const push = (txt) => {
+    const clean = redactSecrets(String(txt || '').trim());
+    if (clean.length >= 6) pool.add(clean);
+  };
+
+  for (const h of s?.recentHistory || []) push(h?.suggestion);
+  for (const ig of s?.ignoredSamples || []) {
+    push(typeof ig === 'string' ? ig : ig?.predicted);
+  }
+  for (const ed of s?.editDeltas || []) push(ed?.predicted);
+
+  try {
+    if (existsSync(PREDICTIONS_DIR)) {
+      for (const f of readdirSync(PREDICTIONS_DIR)) {
+        if (!f.endsWith('.json')) continue;
+        const p = readJsonSafe(join(PREDICTIONS_DIR, f), null);
+        push(p?.suggestion);
+      }
+    }
+  } catch {}
+
+  return Array.from(pool);
+}
+
+/**
+ * Strips Ghost Prompt's own accepted suggestions out of transcript user turns to eliminate
+ * self-reinforcing echo-chamber pollution, while preserving any genuine human suffix/edit delta
+ * the user manually typed after pressing ArrowRight / Tab!
+ */
+export function stripEchoedGpUtterance(rawMsg, knownGpList = []) {
+  const msg = String(rawMsg || '').replace(/\s*\n+\s*/g, '，').replace(/\u00b7/g, '，').trim();
+  if (!msg) return '';
+
+  for (const gp of knownGpList) {
+    if (!gp) continue;
+    const sim = computeBigramSimilarity(msg, gp);
+    if (sim >= 0.88) {
+      return '';
+    }
+    const coreGp = gp.replace(/[。.！!？?，,\s]+$/, '');
+    if ((coreGp.length >= 8 && msg.includes(coreGp)) || sim >= 0.54) {
+      const delta = extractUserEditDelta(gp, msg);
+      return delta.length >= 5 ? delta : '';
+    }
+  }
+
+  // Heuristic de-echo for historical accepted GPs that already aged out of recentHistory
+  let markerHits = 0;
+  for (const re of GP_ECHO_STOCK_MARKERS) {
+    if (re.test(msg)) markerHits++;
+  }
+  if (markerHits >= 2 && /^(?:行，|可以，|帮我确认下刚才修的|先做下隐私脱敏检查)/.test(msg)) {
+    const humanClauses = msg
+      .split(/[。！!]+/)
+      .map((c) => c.replace(/^[，,；;\s]+|[，,；;\s]+$/g, ''))
+      .filter((clause) => {
+        if (clause.length < 5) return false;
+        if (GP_ECHO_STOCK_MARKERS.some((re) => re.test(clause))) return false;
+        if (/^(?:行，|可以，).*(?:回归测试|直接发版|提交推送)/.test(clause)) return false;
+        return true;
+      });
+    return humanClauses.join('，').trim();
+  }
+
+  return msg;
+}
+
 function isUsableCorrectionTurn(text) {
   if (!text) return false;
   if (text.length < 5 || text.length > 220) return false;
@@ -66,7 +151,7 @@ function isUsableCorrectionTurn(text) {
   return CORRECTION_SIGNAL_RE.test(text);
 }
 
-function extractSessionCorrections(transcriptFile, maxBytes = 2 * 1024 * 1024) {
+function extractSessionCorrections(transcriptFile, knownGpList = [], maxBytes = 2 * 1024 * 1024) {
   try {
     const st = statSync(transcriptFile);
     if (st.size <= 0) return { validSession: false, items: [] };
@@ -110,9 +195,10 @@ function extractSessionCorrections(transcriptFile, maxBytes = 2 * 1024 * 1024) {
           if (userMsgSeen === 1 && msg.length > 450) {
             return { validSession: false, items: [] };
           }
-          if (isUsableCorrectionTurn(msg)) {
+          const humanMsg = stripEchoedGpUtterance(msg, knownGpList);
+          if (humanMsg && isUsableCorrectionTurn(humanMsg)) {
             items.push({
-              text: msg.replace(/\s*\n+\s*/g, '，').replace(/\u00b7/g, '，').trim(),
+              text: humanMsg,
               prevBrief: lastAssistantBrief,
             });
           }
@@ -140,6 +226,7 @@ export function buildUserStyleProfile({ force = false, maxSessions = 30 } = {}) 
 
   let scannedSessions = 0;
   const rawCorrections = [];
+  const knownGpList = collectKnownGpSuggestions();
 
   if (existsSync(BRAIN_DIR)) {
     try {
@@ -159,7 +246,7 @@ export function buildUserStyleProfile({ force = false, maxSessions = 30 } = {}) 
         .slice(0, maxSessions);
 
       for (const s of sessionDirs) {
-        const { validSession, items } = extractSessionCorrections(s.path);
+        const { validSession, items } = extractSessionCorrections(s.path, knownGpList);
         if (validSession) scannedSessions++;
         for (const it of items) {
           rawCorrections.push(it);
@@ -223,6 +310,11 @@ export function buildProfilerPrompts({ base, stats, settings = null, customTempl
     )
     .join('\n');
 
+  const editDeltaBlock = (stats?.editDeltas || [])
+    .slice(0, 8)
+    .map((d) => `- 原建议：「${redactSecrets(d.predicted)}」 -> 用户亲手追加修正：「${redactSecrets(d.delta)}」`)
+    .join('\n');
+
   const correctionBlock = (base?.correctionSamples || [])
     .slice(0, 14)
     .map((c, i) =>
@@ -235,6 +327,7 @@ export function buildProfilerPrompts({ base, stats, settings = null, customTempl
   const sysPrompt = String(customTemplate || '').trim() || DEFAULT_PROFILER_SYSTEM_TEMPLATE;
   const userPrompt = [
     existingRules ? `【当前已有规则（请勿重复提炼）】\n${existingRules}` : '',
+    editDeltaBlock ? `【用户采纳建议后亲手追加修改的增量要求（高价值真实痛点）】\n${editDeltaBlock}` : '',
     ignoredBlock ? `【用户未采纳预测 vs 实际发送对比】\n${ignoredBlock}` : '',
     correctionBlock ? `【用户近期真实纠偏与不满原句】\n${correctionBlock}` : '',
   ]
@@ -315,7 +408,9 @@ export async function enrichStyleProfileWithAI({ force = false } = {}) {
     };
     writeJsonAtomic(STYLE_PROFILE_PATH, updatedProfile, 0o600);
     return updatedProfile;
-  } catch {}
+  } catch {
+    if (!force) releaseTurnLock('dislike-ai-distill-lock', 0);
+  }
 
   return base;
 }
