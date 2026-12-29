@@ -28,7 +28,7 @@
 npm install
 npm run build
 
-# 2. 安装官方插件并生成本机个人说话风格画像
+# 2. 安装官方插件至本地插件目录
 npm run install:plugin
 
 # 3. 挂载 1 行通用壳层引导（加 -- --detached-restart 可自动平滑重启客户端生效）
